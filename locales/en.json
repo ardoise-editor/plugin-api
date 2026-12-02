@@ -156,5 +156,14 @@
   "api.network": "Network",
   "api.network_ca": "Certificates of authorities to trust (PEM), beside the system's",
   "api.network_cert": "A certificate and its key (PEM) to show to the servers that ask for one",
-  "api.network_proxy": "The proxy the requests go through (empty: none, or the system's variables)"
+  "api.network_proxy": "The proxy the requests go through (empty: none, or the system's variables)",
+  "api.network_ca_title": "Certificate authorities",
+  "api.network_cert_title": "Client certificate",
+  "api.network_proxy_title": "Proxy",
+  "api.default_timeout_title": "Default timeout",
+  "api.default_timeout": "Seconds a new request waits for an answer before giving up (0: no limit). Each request can set its own.",
+  "api.default_options_title": "Default behaviour",
+  "api.default_options": "What a new request starts with: follow redirects, and check the server's certificate. Each request can change them. Turning the check off is for servers you trust (a local one, a test one).",
+  "api.default_headers_title": "Default headers",
+  "api.default_headers": "Headers added to every request that does not set them itself, written Name: value and separated by |."
 }

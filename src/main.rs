@@ -17,7 +17,7 @@ mod ui;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ardoise_plugin::protocol::{Context, InitializeParams, Settings as EditorSettings, UiEvent};
-use ardoise_plugin::ui::{column, input, text, Node, TextStyle};
+use ardoise_plugin::ui::{card, checkbox, help, input, row, text, Node, TextStyle};
 use ardoise_plugin::{run, Host, Plugin};
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,7 @@ const PANEL: &str = "api";
 const SETTINGS: &str = "settings";
 
 /// What the client trusts and goes through (Preferences › Plugins).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct NetworkSettings {
     #[serde(default)]
     ca_file: String,
@@ -41,6 +41,36 @@ struct NetworkSettings {
     client_cert: String,
     #[serde(default)]
     proxy: String,
+    #[serde(default = "thirty")]
+    timeout_secs: u64,
+    #[serde(default = "yes")]
+    follow_redirects: bool,
+    #[serde(default = "yes")]
+    verify_tls: bool,
+    #[serde(default)]
+    headers: String,
+}
+
+fn thirty() -> u64 {
+    30
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        NetworkSettings {
+            ca_file: String::new(),
+            client_cert: String::new(),
+            proxy: String::new(),
+            timeout_secs: 30,
+            follow_redirects: true,
+            verify_tls: true,
+            headers: String::new(),
+        }
+    }
 }
 
 impl NetworkSettings {
@@ -49,6 +79,10 @@ impl NetworkSettings {
             ca_file: self.ca_file.clone(),
             client_cert: self.client_cert.clone(),
             proxy: self.proxy.clone(),
+            timeout_secs: self.timeout_secs,
+            follow_redirects: self.follow_redirects,
+            verify_tls: self.verify_tls,
+            headers: self.headers.clone(),
         });
     }
 }
@@ -63,6 +97,11 @@ struct KeptTabs {
 }
 
 struct ApiPlugin {
+    /// What the settings panel shows and changes. With an editor that keeps
+    /// the changes waiting it replaces `network` on Apply only.
+    draft: NetworkSettings,
+    /// The editor keeps the changes waiting for Apply.
+    waits: bool,
     shared: Arc<Mutex<Api>>,
     network: NetworkSettings,
     data_dir: std::path::PathBuf,
@@ -152,6 +191,13 @@ impl ApiPlugin {
     }
 
     /// Opens a request in a tab of its own (the tab it has, if it has one).
+    /// A blank request, with the settings the preferences give.
+    fn new_request(&self) -> Request {
+        let mut request = Request::new("");
+        request.settings = http::request_defaults();
+        request
+    }
+
     fn open(&self, host: &Host, request: Request, origin: Option<(u64, u64)>) {
         let (id, title) = {
             let mut api = self.api();
@@ -635,7 +681,7 @@ impl ApiPlugin {
             ("side", "history") => self.api().side = Side::History,
             ("filter", _) => self.api().filter = text(),
             ("new_request", _) => {
-                self.open(host, Request::new(""), None);
+                self.open(host, self.new_request(), None);
                 return;
             }
             ("new_collection", _) => {
@@ -1281,16 +1327,86 @@ impl ApiPlugin {
     }
 
     fn settings_view(&self) -> Node {
-        column([
-            text(t!("api.network")).style(TextStyle::Bold),
-            input("ca_file", &self.network.ca_file, "/path/ca.pem"),
-            text(t!("api.network_ca")).style(TextStyle::Muted),
-            input("client_cert", &self.network.client_cert, "/path/client.pem"),
-            text(t!("api.network_cert")).style(TextStyle::Muted),
-            input("proxy", &self.network.proxy, "http://proxy:3128"),
-            text(t!("api.network_proxy")).style(TextStyle::Muted),
+        // A title with its “?”: the bubble says what the line under it did.
+        let field = |title: String, hint: String| {
+            row([
+                text(title.clone()).style(TextStyle::Bold),
+                help(title, hint),
+            ])
+            .spacing(8.0)
+        };
+        card([
+            field(
+                t!("api.network_ca_title").to_string(),
+                t!("api.network_ca").to_string(),
+            ),
+            input("ca_file", &self.draft.ca_file, "/path/ca.pem"),
+            field(
+                t!("api.network_cert_title").to_string(),
+                t!("api.network_cert").to_string(),
+            ),
+            input("client_cert", &self.draft.client_cert, "/path/client.pem"),
+            field(
+                t!("api.network_proxy_title").to_string(),
+                t!("api.network_proxy").to_string(),
+            ),
+            input("proxy", &self.draft.proxy, "http://proxy:3128"),
+            field(
+                t!("api.default_timeout_title").to_string(),
+                t!("api.default_timeout").to_string(),
+            ),
+            input("default_timeout", self.draft.timeout_secs.to_string(), "30"),
+            field(
+                t!("api.default_options_title").to_string(),
+                t!("api.default_options").to_string(),
+            ),
+            checkbox(
+                "default_redirects",
+                t!("api.redirects"),
+                self.draft.follow_redirects,
+            ),
+            checkbox(
+                "default_verify_tls",
+                t!("api.verify_tls"),
+                self.draft.verify_tls,
+            ),
+            field(
+                t!("api.default_headers_title").to_string(),
+                t!("api.default_headers").to_string(),
+            ),
+            input(
+                "default_headers",
+                &self.draft.headers,
+                "Accept-Language: fr | X-Team: dev",
+            ),
         ])
-        .spacing(6.0)
+        .spacing(10.0)
+    }
+
+    /// How many of the settings are changed and not kept.
+    fn pending(&self) -> usize {
+        [
+            self.network.ca_file != self.draft.ca_file,
+            self.network.client_cert != self.draft.client_cert,
+            self.network.proxy != self.draft.proxy,
+            self.network.timeout_secs != self.draft.timeout_secs,
+            self.network.follow_redirects != self.draft.follow_redirects,
+            self.network.verify_tls != self.draft.verify_tls,
+            self.network.headers != self.draft.headers,
+        ]
+        .into_iter()
+        .filter(|changed| *changed)
+        .count()
+    }
+
+    /// The client follows the draft, and it is kept in the data folder.
+    fn keep_network(&mut self) {
+        self.network = self.draft.clone();
+        self.network.apply();
+        if let Ok(json) = serde_json::to_string_pretty(&self.network) {
+            let _ =
+                fsutil::write_atomic(&self.data_dir.join("settings.json"), json.as_bytes(), false);
+        }
     }
 }
 
@@ -1304,6 +1420,7 @@ impl Plugin for ApiPlugin {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         self.network.apply();
+        self.draft = self.network.clone();
         let mut api = Api::load();
         // The requests open in tabs the last time.
         let kept: KeptTabs = std::fs::read_to_string(self.tabs_file())
@@ -1318,7 +1435,7 @@ impl Plugin for ApiPlugin {
 
     fn command(&mut self, host: &Host, command: &str, _: &Context) {
         match command {
-            "api.new_request" => self.open(host, Request::new(""), None),
+            "api.new_request" => self.open(host, self.new_request(), None),
             "api.show" => {
                 host.show_panel(PANEL);
                 self.draw_panel(host);
@@ -1355,21 +1472,60 @@ impl Plugin for ApiPlugin {
             SETTINGS => {
                 let value = event.text().unwrap_or_default().to_string();
                 match event.action.as_str() {
-                    "ca_file" => self.network.ca_file = value,
-                    "client_cert" => self.network.client_cert = value,
-                    "proxy" => self.network.proxy = value,
+                    "ca_file" => self.draft.ca_file = value,
+                    "client_cert" => self.draft.client_cert = value,
+                    "proxy" => self.draft.proxy = value,
+                    "default_timeout" => {
+                        let digits: String =
+                            value.chars().filter(char::is_ascii_digit).take(5).collect();
+                        self.draft.timeout_secs = digits.parse().unwrap_or(0);
+                    }
+                    "default_headers" => self.draft.headers = value,
+                    "default_redirects" => {
+                        self.draft.follow_redirects = event.checked().unwrap_or(false)
+                    }
+                    "default_verify_tls" => {
+                        self.draft.verify_tls = event.checked().unwrap_or(false)
+                    }
                     _ => return,
                 }
-                self.network.apply();
-                if let Ok(json) = serde_json::to_string_pretty(&self.network) {
-                    let _ = fsutil::write_atomic(
-                        &self.data_dir.join("settings.json"),
-                        json.as_bytes(),
-                        false,
-                    );
+                if self.waits {
+                    host.settings_pending(SETTINGS, self.pending());
+                } else {
+                    self.keep_network();
                 }
             }
             tab => self.tab_event(host, tab, event),
+        }
+    }
+
+    fn settings_mode(&mut self, host: &Host, draft: bool) {
+        self.waits = draft;
+        if draft {
+            host.settings_pending(SETTINGS, self.pending());
+        }
+    }
+
+    fn settings_apply(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.keep_network();
+            host.settings_pending(SETTINGS, 0);
+        }
+    }
+
+    fn settings_cancel(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.draft = self.network.clone();
+            host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, self.settings_view());
+        }
+    }
+
+    fn settings_reset(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.draft = NetworkSettings::default();
+            host.settings_pending(SETTINGS, self.pending());
+            host.render(SETTINGS, self.settings_view());
         }
     }
 
@@ -1413,10 +1569,64 @@ fn main() -> std::io::Result<()> {
         .enable_all()
         .build()?;
     run(ApiPlugin {
+        draft: NetworkSettings::default(),
+        waits: false,
         shared: Arc::new(Mutex::new(Api::empty())),
         network: NetworkSettings::default(),
         data_dir: std::path::PathBuf::new(),
         runtime,
         forgotten: false,
     })
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn plugin() -> ApiPlugin {
+        ApiPlugin {
+            draft: NetworkSettings::default(),
+            waits: false,
+            shared: Arc::new(Mutex::new(Api::empty())),
+            network: NetworkSettings::default(),
+            data_dir: std::path::PathBuf::new(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+            forgotten: false,
+        }
+    }
+
+    #[test]
+    fn the_fields_say_what_they_are_in_a_bubble() {
+        let page = serde_json::to_string(&plugin().settings_view()).unwrap();
+        assert_eq!(page.matches("\"type\":\"help\"").count(), 6);
+        assert!(page.contains("ca_file") && page.contains("proxy"));
+        assert!(page.contains("default_headers") && page.contains("default_timeout"));
+    }
+
+    #[test]
+    fn a_new_request_starts_with_the_defaults_of_the_preferences() {
+        let mut p = plugin();
+        p.network.timeout_secs = 5;
+        p.network.verify_tls = false;
+        p.network.follow_redirects = false;
+        p.network.apply();
+        let r = p.new_request();
+        assert_eq!(r.settings.timeout_secs, 5);
+        assert!(!r.settings.verify_tls && !r.settings.follow_redirects);
+        NetworkSettings::default().apply();
+        assert_eq!(p.new_request().settings, api::model::Settings::default());
+    }
+
+    #[test]
+    fn changes_are_counted_until_they_are_kept() {
+        let mut api = plugin();
+        assert_eq!(api.pending(), 0);
+        api.draft.proxy = "http://p:1".into();
+        api.draft.ca_file = "/a.pem".into();
+        assert_eq!(api.pending(), 2);
+        api.draft = api.network.clone();
+        assert_eq!(api.pending(), 0);
+    }
 }
