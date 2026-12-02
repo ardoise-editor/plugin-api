@@ -156,5 +156,8 @@
   "api.network": "Network",
   "api.network_ca": "Certificates of authorities to trust (PEM), beside the system's",
   "api.network_cert": "A certificate and its key (PEM) to show to the servers that ask for one",
-  "api.network_proxy": "The proxy the requests go through (empty: none, or the system's variables)"
+  "api.network_proxy": "The proxy the requests go through (empty: none, or the system's variables)",
+  "api.network_ca_title": "Certificate authorities",
+  "api.network_cert_title": "Client certificate",
+  "api.network_proxy_title": "Proxy"
 }

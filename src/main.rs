@@ -17,7 +17,7 @@ mod ui;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ardoise_plugin::protocol::{Context, InitializeParams, Settings as EditorSettings, UiEvent};
-use ardoise_plugin::ui::{column, input, text, Node, TextStyle};
+use ardoise_plugin::ui::{column, help, input, row, text, Node, TextStyle};
 use ardoise_plugin::{run, Host, Plugin};
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,11 @@ struct KeptTabs {
 }
 
 struct ApiPlugin {
+    /// What the settings panel shows and changes. With an editor that keeps
+    /// the changes waiting it replaces `network` on Apply only.
+    draft: NetworkSettings,
+    /// The editor keeps the changes waiting for Apply.
+    waits: bool,
     shared: Arc<Mutex<Api>>,
     network: NetworkSettings,
     data_dir: std::path::PathBuf,
@@ -1281,16 +1286,54 @@ impl ApiPlugin {
     }
 
     fn settings_view(&self) -> Node {
+        // A title with its “?”: the bubble says what the line under it did.
+        let field = |title: String, hint: String| {
+            row([
+                text(title.clone()).style(TextStyle::Bold),
+                help(title, hint),
+            ])
+            .spacing(8.0)
+        };
         column([
-            text(t!("api.network")).style(TextStyle::Bold),
-            input("ca_file", &self.network.ca_file, "/path/ca.pem"),
-            text(t!("api.network_ca")).style(TextStyle::Muted),
-            input("client_cert", &self.network.client_cert, "/path/client.pem"),
-            text(t!("api.network_cert")).style(TextStyle::Muted),
-            input("proxy", &self.network.proxy, "http://proxy:3128"),
-            text(t!("api.network_proxy")).style(TextStyle::Muted),
+            field(
+                t!("api.network_ca_title").to_string(),
+                t!("api.network_ca").to_string(),
+            ),
+            input("ca_file", &self.draft.ca_file, "/path/ca.pem"),
+            field(
+                t!("api.network_cert_title").to_string(),
+                t!("api.network_cert").to_string(),
+            ),
+            input("client_cert", &self.draft.client_cert, "/path/client.pem"),
+            field(
+                t!("api.network_proxy_title").to_string(),
+                t!("api.network_proxy").to_string(),
+            ),
+            input("proxy", &self.draft.proxy, "http://proxy:3128"),
         ])
-        .spacing(6.0)
+        .spacing(8.0)
+    }
+
+    /// How many of the three settings are changed and not kept.
+    fn pending(&self) -> usize {
+        [
+            self.network.ca_file != self.draft.ca_file,
+            self.network.client_cert != self.draft.client_cert,
+            self.network.proxy != self.draft.proxy,
+        ]
+        .into_iter()
+        .filter(|changed| *changed)
+        .count()
+    }
+
+    /// The client follows the draft, and it is kept in the data folder.
+    fn keep_network(&mut self) {
+        self.network = self.draft.clone();
+        self.network.apply();
+        if let Ok(json) = serde_json::to_string_pretty(&self.network) {
+            let _ =
+                fsutil::write_atomic(&self.data_dir.join("settings.json"), json.as_bytes(), false);
+        }
     }
 }
 
@@ -1304,6 +1347,7 @@ impl Plugin for ApiPlugin {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         self.network.apply();
+        self.draft = self.network.clone();
         let mut api = Api::load();
         // The requests open in tabs the last time.
         let kept: KeptTabs = std::fs::read_to_string(self.tabs_file())
@@ -1355,21 +1399,48 @@ impl Plugin for ApiPlugin {
             SETTINGS => {
                 let value = event.text().unwrap_or_default().to_string();
                 match event.action.as_str() {
-                    "ca_file" => self.network.ca_file = value,
-                    "client_cert" => self.network.client_cert = value,
-                    "proxy" => self.network.proxy = value,
+                    "ca_file" => self.draft.ca_file = value,
+                    "client_cert" => self.draft.client_cert = value,
+                    "proxy" => self.draft.proxy = value,
                     _ => return,
                 }
-                self.network.apply();
-                if let Ok(json) = serde_json::to_string_pretty(&self.network) {
-                    let _ = fsutil::write_atomic(
-                        &self.data_dir.join("settings.json"),
-                        json.as_bytes(),
-                        false,
-                    );
+                if self.waits {
+                    host.settings_pending(SETTINGS, self.pending());
+                } else {
+                    self.keep_network();
                 }
             }
             tab => self.tab_event(host, tab, event),
+        }
+    }
+
+    fn settings_mode(&mut self, host: &Host, draft: bool) {
+        self.waits = draft;
+        if draft {
+            host.settings_pending(SETTINGS, self.pending());
+        }
+    }
+
+    fn settings_apply(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.keep_network();
+            host.settings_pending(SETTINGS, 0);
+        }
+    }
+
+    fn settings_cancel(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.draft = self.network.clone();
+            host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, self.settings_view());
+        }
+    }
+
+    fn settings_reset(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.draft = NetworkSettings::default();
+            host.settings_pending(SETTINGS, self.pending());
+            host.render(SETTINGS, self.settings_view());
         }
     }
 
@@ -1413,10 +1484,49 @@ fn main() -> std::io::Result<()> {
         .enable_all()
         .build()?;
     run(ApiPlugin {
+        draft: NetworkSettings::default(),
+        waits: false,
         shared: Arc::new(Mutex::new(Api::empty())),
         network: NetworkSettings::default(),
         data_dir: std::path::PathBuf::new(),
         runtime,
         forgotten: false,
     })
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn plugin() -> ApiPlugin {
+        ApiPlugin {
+            draft: NetworkSettings::default(),
+            waits: false,
+            shared: Arc::new(Mutex::new(Api::empty())),
+            network: NetworkSettings::default(),
+            data_dir: std::path::PathBuf::new(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+            forgotten: false,
+        }
+    }
+
+    #[test]
+    fn the_fields_say_what_they_are_in_a_bubble() {
+        let page = serde_json::to_string(&plugin().settings_view()).unwrap();
+        assert_eq!(page.matches("\"type\":\"help\"").count(), 3);
+        assert!(page.contains("ca_file") && page.contains("proxy"));
+    }
+
+    #[test]
+    fn changes_are_counted_until_they_are_kept() {
+        let mut api = plugin();
+        assert_eq!(api.pending(), 0);
+        api.draft.proxy = "http://p:1".into();
+        api.draft.ca_file = "/a.pem".into();
+        assert_eq!(api.pending(), 2);
+        api.draft = api.network.clone();
+        assert_eq!(api.pending(), 0);
+    }
 }

@@ -156,5 +156,8 @@
   "api.network": "Réseau",
   "api.network_ca": "Certificats d'autorités à accepter (PEM), en plus de ceux du système",
   "api.network_cert": "Un certificat et sa clé (PEM) à présenter aux serveurs qui en demandent un",
-  "api.network_proxy": "Le proxy par lequel passent les requêtes (vide : aucun, ou les variables du système)"
+  "api.network_proxy": "Le proxy par lequel passent les requêtes (vide : aucun, ou les variables du système)",
+  "api.network_ca_title": "Autorités de certification",
+  "api.network_cert_title": "Certificat client",
+  "api.network_proxy_title": "Proxy"
 }
