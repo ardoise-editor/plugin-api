@@ -17,7 +17,7 @@ mod ui;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ardoise_plugin::protocol::{Context, InitializeParams, Settings as EditorSettings, UiEvent};
-use ardoise_plugin::ui::{column, help, input, row, text, Node, TextStyle};
+use ardoise_plugin::ui::{card, help, input, row, text, Node, TextStyle};
 use ardoise_plugin::{run, Host, Plugin};
 use serde::{Deserialize, Serialize};
 
@@ -1294,7 +1294,7 @@ impl ApiPlugin {
             ])
             .spacing(8.0)
         };
-        column([
+        card([
             field(
                 t!("api.network_ca_title").to_string(),
                 t!("api.network_ca").to_string(),
@@ -1311,7 +1311,7 @@ impl ApiPlugin {
             ),
             input("proxy", &self.draft.proxy, "http://proxy:3128"),
         ])
-        .spacing(8.0)
+        .spacing(10.0)
     }
 
     /// How many of the three settings are changed and not kept.
