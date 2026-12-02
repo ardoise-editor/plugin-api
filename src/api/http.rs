@@ -60,28 +60,74 @@ pub fn parse_cookie(line: &str) -> Option<Cookie> {
 }
 
 /// What the client trusts and goes through, from the preferences.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Network {
     pub ca_file: String,
     pub client_cert: String,
     pub proxy: String,
+    /// What a new request starts with.
+    pub timeout_secs: u64,
+    pub follow_redirects: bool,
+    pub verify_tls: bool,
+    /// Headers added to every request that does not set them, as
+    /// `Name: value | Name: value`.
+    pub headers: String,
 }
 
-static NETWORK: std::sync::RwLock<Network> = std::sync::RwLock::new(Network {
-    ca_file: String::new(),
-    client_cert: String::new(),
-    proxy: String::new(),
-});
+impl Default for Network {
+    fn default() -> Self {
+        Network {
+            ca_file: String::new(),
+            client_cert: String::new(),
+            proxy: String::new(),
+            timeout_secs: 30,
+            follow_redirects: true,
+            verify_tls: true,
+            headers: String::new(),
+        }
+    }
+}
+
+static NETWORK: std::sync::RwLock<Option<Network>> = std::sync::RwLock::new(None);
+
+/// The settings a new request starts with.
+pub fn request_defaults() -> super::model::Settings {
+    let n = NETWORK
+        .read()
+        .ok()
+        .and_then(|n| n.clone())
+        .unwrap_or_default();
+    super::model::Settings {
+        timeout_secs: n.timeout_secs,
+        follow_redirects: n.follow_redirects,
+        verify_tls: n.verify_tls,
+    }
+}
+
+/// The default headers: `Name: value` entries separated by `|`.
+pub fn default_headers(line: &str) -> Vec<(String, String)> {
+    line.split('|')
+        .filter_map(|entry| {
+            let (name, value) = entry.split_once(':')?;
+            let (name, value) = (name.trim(), value.trim());
+            (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
+}
 
 pub fn set_network(network: Network) {
     if let Ok(mut current) = NETWORK.write() {
-        *current = network;
+        *current = Some(network);
     }
 }
 
 /// The client builder with the certificates and the proxy of the preferences.
 fn with_network(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, String> {
-    let network = NETWORK.read().map(|n| n.clone()).unwrap_or_default();
+    let network = NETWORK
+        .read()
+        .ok()
+        .and_then(|n| n.clone())
+        .unwrap_or_default();
     apply_network(builder, &network)
 }
 
@@ -138,7 +184,22 @@ pub async fn send(request: Resolved) -> Result<Response, String> {
         .map_err(|e| e.to_string())?;
     let mut headers_out: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> =
         Vec::new();
-    for (shown, value) in &request.headers {
+    let mut shown_headers = request.headers.clone();
+    let mine = NETWORK
+        .read()
+        .ok()
+        .and_then(|n| n.clone())
+        .unwrap_or_default();
+    // The default headers, for what the request does not set itself.
+    for (name, value) in default_headers(&mine.headers) {
+        if !shown_headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            shown_headers.push((name, value));
+        }
+    }
+    for (shown, value) in &shown_headers {
         let name = reqwest::header::HeaderName::from_bytes(shown.as_bytes())
             .map_err(|_| t!("api.err_header_name", name = shown).to_string())?;
         let value = reqwest::header::HeaderValue::from_str(value)
@@ -1042,5 +1103,22 @@ mod tests {
         assert_eq!(class_of(301), Class::Redirect);
         assert_eq!(class_of(404), Class::ClientError);
         assert_eq!(class_of(503), Class::ServerError);
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    #[test]
+    fn default_headers_are_name_value_entries_separated_by_a_bar() {
+        assert_eq!(
+            default_headers("Accept-Language: fr | X-Team: dev:ops |  | nothing | : empty"),
+            [
+                ("Accept-Language".to_string(), "fr".to_string()),
+                ("X-Team".to_string(), "dev:ops".to_string())
+            ]
+        );
+        assert!(default_headers("").is_empty());
     }
 }

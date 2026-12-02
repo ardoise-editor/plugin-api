@@ -17,7 +17,7 @@ mod ui;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ardoise_plugin::protocol::{Context, InitializeParams, Settings as EditorSettings, UiEvent};
-use ardoise_plugin::ui::{card, help, input, row, text, Node, TextStyle};
+use ardoise_plugin::ui::{card, checkbox, help, input, row, text, Node, TextStyle};
 use ardoise_plugin::{run, Host, Plugin};
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,7 @@ const PANEL: &str = "api";
 const SETTINGS: &str = "settings";
 
 /// What the client trusts and goes through (Preferences › Plugins).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct NetworkSettings {
     #[serde(default)]
     ca_file: String,
@@ -41,6 +41,36 @@ struct NetworkSettings {
     client_cert: String,
     #[serde(default)]
     proxy: String,
+    #[serde(default = "thirty")]
+    timeout_secs: u64,
+    #[serde(default = "yes")]
+    follow_redirects: bool,
+    #[serde(default = "yes")]
+    verify_tls: bool,
+    #[serde(default)]
+    headers: String,
+}
+
+fn thirty() -> u64 {
+    30
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        NetworkSettings {
+            ca_file: String::new(),
+            client_cert: String::new(),
+            proxy: String::new(),
+            timeout_secs: 30,
+            follow_redirects: true,
+            verify_tls: true,
+            headers: String::new(),
+        }
+    }
 }
 
 impl NetworkSettings {
@@ -49,6 +79,10 @@ impl NetworkSettings {
             ca_file: self.ca_file.clone(),
             client_cert: self.client_cert.clone(),
             proxy: self.proxy.clone(),
+            timeout_secs: self.timeout_secs,
+            follow_redirects: self.follow_redirects,
+            verify_tls: self.verify_tls,
+            headers: self.headers.clone(),
         });
     }
 }
@@ -157,6 +191,13 @@ impl ApiPlugin {
     }
 
     /// Opens a request in a tab of its own (the tab it has, if it has one).
+    /// A blank request, with the settings the preferences give.
+    fn new_request(&self) -> Request {
+        let mut request = Request::new("");
+        request.settings = http::request_defaults();
+        request
+    }
+
     fn open(&self, host: &Host, request: Request, origin: Option<(u64, u64)>) {
         let (id, title) = {
             let mut api = self.api();
@@ -640,7 +681,7 @@ impl ApiPlugin {
             ("side", "history") => self.api().side = Side::History,
             ("filter", _) => self.api().filter = text(),
             ("new_request", _) => {
-                self.open(host, Request::new(""), None);
+                self.open(host, self.new_request(), None);
                 return;
             }
             ("new_collection", _) => {
@@ -1310,16 +1351,48 @@ impl ApiPlugin {
                 t!("api.network_proxy").to_string(),
             ),
             input("proxy", &self.draft.proxy, "http://proxy:3128"),
+            field(
+                t!("api.default_timeout_title").to_string(),
+                t!("api.default_timeout").to_string(),
+            ),
+            input("default_timeout", self.draft.timeout_secs.to_string(), "30"),
+            field(
+                t!("api.default_options_title").to_string(),
+                t!("api.default_options").to_string(),
+            ),
+            checkbox(
+                "default_redirects",
+                t!("api.redirects"),
+                self.draft.follow_redirects,
+            ),
+            checkbox(
+                "default_verify_tls",
+                t!("api.verify_tls"),
+                self.draft.verify_tls,
+            ),
+            field(
+                t!("api.default_headers_title").to_string(),
+                t!("api.default_headers").to_string(),
+            ),
+            input(
+                "default_headers",
+                &self.draft.headers,
+                "Accept-Language: fr | X-Team: dev",
+            ),
         ])
         .spacing(10.0)
     }
 
-    /// How many of the three settings are changed and not kept.
+    /// How many of the settings are changed and not kept.
     fn pending(&self) -> usize {
         [
             self.network.ca_file != self.draft.ca_file,
             self.network.client_cert != self.draft.client_cert,
             self.network.proxy != self.draft.proxy,
+            self.network.timeout_secs != self.draft.timeout_secs,
+            self.network.follow_redirects != self.draft.follow_redirects,
+            self.network.verify_tls != self.draft.verify_tls,
+            self.network.headers != self.draft.headers,
         ]
         .into_iter()
         .filter(|changed| *changed)
@@ -1362,7 +1435,7 @@ impl Plugin for ApiPlugin {
 
     fn command(&mut self, host: &Host, command: &str, _: &Context) {
         match command {
-            "api.new_request" => self.open(host, Request::new(""), None),
+            "api.new_request" => self.open(host, self.new_request(), None),
             "api.show" => {
                 host.show_panel(PANEL);
                 self.draw_panel(host);
@@ -1402,6 +1475,18 @@ impl Plugin for ApiPlugin {
                     "ca_file" => self.draft.ca_file = value,
                     "client_cert" => self.draft.client_cert = value,
                     "proxy" => self.draft.proxy = value,
+                    "default_timeout" => {
+                        let digits: String =
+                            value.chars().filter(char::is_ascii_digit).take(5).collect();
+                        self.draft.timeout_secs = digits.parse().unwrap_or(0);
+                    }
+                    "default_headers" => self.draft.headers = value,
+                    "default_redirects" => {
+                        self.draft.follow_redirects = event.checked().unwrap_or(false)
+                    }
+                    "default_verify_tls" => {
+                        self.draft.verify_tls = event.checked().unwrap_or(false)
+                    }
                     _ => return,
                 }
                 if self.waits {
@@ -1515,8 +1600,23 @@ mod settings_tests {
     #[test]
     fn the_fields_say_what_they_are_in_a_bubble() {
         let page = serde_json::to_string(&plugin().settings_view()).unwrap();
-        assert_eq!(page.matches("\"type\":\"help\"").count(), 3);
+        assert_eq!(page.matches("\"type\":\"help\"").count(), 6);
         assert!(page.contains("ca_file") && page.contains("proxy"));
+        assert!(page.contains("default_headers") && page.contains("default_timeout"));
+    }
+
+    #[test]
+    fn a_new_request_starts_with_the_defaults_of_the_preferences() {
+        let mut p = plugin();
+        p.network.timeout_secs = 5;
+        p.network.verify_tls = false;
+        p.network.follow_redirects = false;
+        p.network.apply();
+        let r = p.new_request();
+        assert_eq!(r.settings.timeout_secs, 5);
+        assert!(!r.settings.verify_tls && !r.settings.follow_redirects);
+        NetworkSettings::default().apply();
+        assert_eq!(p.new_request().settings, api::model::Settings::default());
     }
 
     #[test]

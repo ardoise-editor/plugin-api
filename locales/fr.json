@@ -159,5 +159,11 @@
   "api.network_proxy": "Le proxy par lequel passent les requêtes (vide : aucun, ou les variables du système)",
   "api.network_ca_title": "Autorités de certification",
   "api.network_cert_title": "Certificat client",
-  "api.network_proxy_title": "Proxy"
+  "api.network_proxy_title": "Proxy",
+  "api.default_timeout_title": "Délai d’attente par défaut",
+  "api.default_timeout": "Secondes qu’une nouvelle requête attend une réponse avant d’abandonner (0 : sans limite). Chaque requête peut avoir le sien.",
+  "api.default_options_title": "Comportement par défaut",
+  "api.default_options": "Ce avec quoi démarre une nouvelle requête : suivre les redirections, et vérifier le certificat du serveur. Chaque requête peut les changer. Désactiver la vérification est pour les serveurs de confiance (local, de test).",
+  "api.default_headers_title": "En-têtes par défaut",
+  "api.default_headers": "En-têtes ajoutés à toute requête qui ne les définit pas elle-même, écrits Nom: valeur et séparés par |."
 }
