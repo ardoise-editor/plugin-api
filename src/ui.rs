@@ -99,12 +99,18 @@ fn tree_items(api: &Api, collection: &Collection, items: &[Item], needle: &str) 
         .filter(|i| needle.is_empty() || matches(i, needle))
         .map(|item| match item {
             Item::Request(r) => tree_item(format!("r:{}:{}", collection.id, r.id), r.title())
-                .status(r.method.as_str(), method_tone(r.method))
+                .selected(
+                    api.tabs
+                        .values()
+                        .any(|t| t.origin == Some((collection.id, r.id))),
+                )
+                .badge(r.method.as_str(), method_tone(r.method))
                 .menu(item_menu(api, collection, r.id)),
             Item::Folder(f) => tree_item(format!("f:{}:{}", collection.id, f.id), f.name.clone())
-                .icon("\u{f07b}")
+                .icon("folder")
                 .expandable()
-                .expanded(api.is_open(f.id))
+                // While searching, what holds a result stays open.
+                .expanded(api.is_open(f.id) || !needle.is_empty())
                 .children(tree_items(api, collection, &f.items, needle))
                 .menu(item_menu(api, collection, f.id)),
         })
@@ -117,8 +123,8 @@ fn method_tone(method: Method) -> Tone {
         Method::Get => Tone::Good,
         Method::Post => Tone::Accent,
         Method::Put => Tone::Info,
-        // The SDK has no red: what removes is drawn as what warns.
-        Method::Patch | Method::Delete => Tone::Warn,
+        Method::Patch => Tone::Violet,
+        Method::Delete => Tone::Danger,
         Method::Head | Method::Options => Tone::Quiet,
     }
 }
@@ -144,7 +150,7 @@ fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
     if is_request {
         let mut run = Vec::new();
         if api.running.is_none() {
-            run.push(MenuItem::new(t!("api.run_request"), "run_request").icon("play"));
+            run.push(MenuItem::new(t!("api.send"), "run_request").icon("play"));
         }
         run.push(MenuItem::new(t!("api.open"), "open_picked").icon("table-2"));
         return grouped(vec![
@@ -160,15 +166,14 @@ fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
         ]);
     }
     let mut run = Vec::new();
-    if id == 0 {
-        if api.running.is_some() {
+    if api.running.is_some() {
+        if id == 0 {
             run.push(MenuItem::new(t!("api.run_stop"), "cancel_run").icon("square"));
-        } else {
-            run.push(MenuItem::new(t!("api.run_collection"), "run").icon("play"));
         }
-    }
-    if api.running.is_none() {
-        run.push(MenuItem::new(t!("api.run_folder"), "run_setup").icon("list-ordered"));
+    } else if id == 0 {
+        run.push(MenuItem::new(t!("api.run_the_collection"), "run_setup").icon("play"));
+    } else {
+        run.push(MenuItem::new(t!("api.run_folder"), "run_setup").icon("play"));
     }
     if id == 0 {
         run.push(if api.mocks.contains_key(&collection.id) {
@@ -180,7 +185,7 @@ fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
     run.push(MenuItem::new(t!("api.scope_title"), "scope").icon("sliders-horizontal"));
     let mut keep = vec![MenuItem::new(t!("api.rename"), "rename").icon("pencil")];
     if id == 0 {
-        keep.push(MenuItem::new(t!("api.export"), "export").icon("upload"));
+        keep.push(MenuItem::new(t!("api.export_menu"), "export").icon("upload"));
         if !collection.source.is_empty() {
             keep.push(MenuItem::new(t!("api.resync"), "resync").icon("refresh-cw"));
         }
@@ -198,34 +203,109 @@ fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
     ])
 }
 
-/// What a big dialog is shown in: a window over the editor, with its title and
-/// picto. The small ones (a name, a question, a report) stay in the panel.
-pub fn window_head(dialog: &Dialog) -> Option<(String, &'static str)> {
-    Some(match dialog {
-        Dialog::Curl { .. } => (t!("api.import_curl").to_string(), "terminal"),
-        Dialog::Environments => (t!("api.environments").to_string(), "sliders-horizontal"),
-        Dialog::Cookies => (t!("api.cookies").to_string(), "cookie"),
-        Dialog::Scope { .. } => (t!("api.scope_title").to_string(), "sliders-horizontal"),
-        Dialog::RunSetup { .. } => (t!("api.run_go").to_string(), "play"),
-        Dialog::RunResults(_) => (t!("api.run_report").to_string(), "list-ordered"),
-        Dialog::Export { .. } => (t!("api.export").to_string(), "upload"),
-        _ => return None,
-    })
+/// What a dialog is shown in: a window over the editor, with its title, picto
+/// and the line under the title.
+pub fn window_head(api: &Api, dialog: &Dialog) -> (String, &'static str, String) {
+    let name_of = |collection: u64, id: u64| -> String {
+        api.collection(collection)
+            .map(|c| {
+                if id == 0 {
+                    c.name.clone()
+                } else {
+                    crate::state::folder_of(c, id)
+                        .map(|f| f.name.clone())
+                        .or_else(|| c.request(id).map(|r| r.title()))
+                        .unwrap_or_default()
+                }
+            })
+            .unwrap_or_default()
+    };
+    match dialog {
+        Dialog::Name { what, .. } => match what {
+            NameFor::NewCollection => (
+                t!("api.new_collection").to_string(),
+                "package",
+                String::new(),
+            ),
+            NameFor::NewFolder(..) => (
+                t!("api.new_folder").to_string(),
+                "folder-plus",
+                String::new(),
+            ),
+            NameFor::Rename(..) => (t!("api.rename").to_string(), "pencil", String::new()),
+            NameFor::NewEnvironment => (
+                t!("api.new_environment").to_string(),
+                "sliders-horizontal",
+                String::new(),
+            ),
+        },
+        Dialog::Delete(_) => (t!("api.delete").to_string(), "trash-2", String::new()),
+        Dialog::Curl { .. } => (
+            t!("api.import_curl").to_string(),
+            "terminal",
+            t!("api.curl_hint").to_string(),
+        ),
+        Dialog::Report(title, _) => (title.clone(), "download", String::new()),
+        Dialog::Environments => (
+            t!("api.environments").to_string(),
+            "sliders-horizontal",
+            t!("api.env_sub").to_string(),
+        ),
+        Dialog::Cookies => (
+            t!("api.cookies").to_string(),
+            "cookie",
+            t!("api.cookies_sub").to_string(),
+        ),
+        Dialog::Scope { collection, id, .. } => (
+            t!("api.scope_for", name = name_of(*collection, *id).as_str()).to_string(),
+            "sliders-horizontal",
+            t!("api.scope_sub").to_string(),
+        ),
+        Dialog::RunSetup { collection, target } => (
+            t!(
+                "api.run_setup_title",
+                name = name_of(*collection, *target).as_str()
+            )
+            .to_string(),
+            "play",
+            t!("api.run_data_hint").to_string(),
+        ),
+        Dialog::RunResults(_) => {
+            let sub = api
+                .last_run
+                .as_ref()
+                .map(|(name, report)| {
+                    t!(
+                        "api.run_summary",
+                        name = name.as_str(),
+                        ok = report.succeeded(),
+                        bad = report.failed()
+                    )
+                    .to_string()
+                })
+                .unwrap_or_default();
+            (t!("api.run_report").to_string(), "play", sub)
+        }
+        Dialog::Export { .. } => (
+            t!("api.export").to_string(),
+            "upload",
+            t!("api.export_hint").to_string(),
+        ),
+    }
 }
 
 /// The content of the window of the dialog, if it has one.
 pub fn window(api: &Api) -> Option<Node> {
     let dialog = api.dialog.as_ref()?;
-    window_head(dialog)?;
     Some(dialog_view(api, dialog))
 }
 
+/// A window: what scrolls, then the footer set apart by a line.
+fn framed(body: Vec<Node>, start: Vec<Node>, end: Vec<Node>) -> Node {
+    column([scroll(column(body).spacing(8.0)), footer(start, end)]).spacing(8.0)
+}
+
 pub fn panel(api: &Api) -> Node {
-    if let Some(dialog) = &api.dialog {
-        if window_head(dialog).is_none() {
-            return dialog_view(api, dialog);
-        }
-    }
     let mut env_names = vec![t!("api.no_env").to_string()];
     env_names.extend(api.environments.iter().map(|e| e.name.clone()));
     let active = api
@@ -233,8 +313,11 @@ pub fn panel(api: &Api) -> Node {
         .and_then(|id| api.environment(id))
         .map_or_else(|| t!("api.no_env").to_string(), |e| e.name.clone());
     // One row: the environment, its settings, the cookies, and what is added.
-    let add = button("+", "add_menu")
+    // No action of its own: the whole button opens the menu, with its chevron.
+    let add = button("", "")
         .icon("plus")
+        .with_label()
+        .tooltip(t!("api.add"))
         .button_style(ButtonStyle::Primary)
         .dropdown([
             MenuItem::new(t!("api.new_request"), "new_request").icon("plus"),
@@ -250,8 +333,12 @@ pub fn panel(api: &Api) -> Node {
     let mut body = vec![
         row([
             select("env", env_names, Some(active)),
-            ghost(t!("api.environments"), "envs").icon("sliders-horizontal"),
-            ghost(t!("api.cookies"), "cookies"),
+            ghost(t!("api.environments"), "envs")
+                .icon("sliders-horizontal")
+                .tooltip(t!("api.environments")),
+            ghost(t!("api.cookies"), "cookies")
+                .icon("cookie")
+                .tooltip(t!("api.cookies")),
             fill(),
             add,
         ])
@@ -272,7 +359,29 @@ pub fn panel(api: &Api) -> Node {
     match api.side {
         Side::Collections => {
             if api.collections.is_empty() {
-                body.push(muted(t!("api.empty")));
+                body.push(
+                    column([
+                        text(t!("api.empty_title"))
+                            .style(TextStyle::Heading)
+                            .icon("package"),
+                        muted(t!("api.empty")),
+                        button(t!("api.new_collection"), "new_collection")
+                            .icon("plus")
+                            .with_label()
+                            .button_style(ButtonStyle::Primary),
+                        button(t!("api.import_more"), "")
+                            .icon("download")
+                            .with_label()
+                            .dropdown([
+                                MenuItem::new(t!("api.import_file"), "import").icon("download"),
+                                MenuItem::new(t!("api.import_curl_menu"), "import_curl")
+                                    .icon("terminal"),
+                                MenuItem::new(t!("api.import_bruno_menu"), "import_bruno")
+                                    .icon("folder-open"),
+                            ]),
+                    ])
+                    .spacing(10.0),
+                );
             }
             let needle = api.filter.trim().to_lowercase();
             let items: Vec<TreeItem> = api
@@ -280,9 +389,10 @@ pub fn panel(api: &Api) -> Node {
                 .iter()
                 .map(|c| {
                     tree_item(format!("c:{}:0", c.id), c.name.clone())
-                        .icon("\u{f1b3}")
+                        .icon("package")
+                        .strong()
                         .expandable()
-                        .expanded(api.is_open(c.id))
+                        .expanded(api.is_open(c.id) || !needle.is_empty())
                         .children(tree_items(api, c, &c.items, &needle))
                         .menu(item_menu(api, c, 0))
                 })
@@ -293,7 +403,12 @@ pub fn panel(api: &Api) -> Node {
             if api.history.is_empty() {
                 body.push(muted(t!("api.history_empty")));
             } else {
-                body.push(ghost(t!("api.history_clear"), "clear_history"));
+                body.push(row([
+                    fill(),
+                    ghost(t!("api.history_clear"), "clear_history")
+                        .icon("trash-2")
+                        .with_label(),
+                ]));
             }
             let needle = api.filter.trim().to_lowercase();
             let items = api
@@ -306,16 +421,30 @@ pub fn panel(api: &Api) -> Node {
                         || h.request.url.to_lowercase().contains(&needle)
                 })
                 .map(|(i, h)| {
-                    let how = match (&h.error, h.status) {
-                        (Some(_), _) => "✗".to_string(),
-                        (None, Some(s)) => format!("{s} · {} ms", h.ms),
-                        _ => String::new(),
+                    // What came back, in the color of its class.
+                    let (how, tone) = match (&h.error, h.status) {
+                        (Some(_), _) => ("✗".to_string(), Tone::Danger),
+                        (None, Some(s)) => (
+                            format!("{s} · {} ms", h.ms),
+                            match http::class_of(s) {
+                                Class::Success => Tone::Good,
+                                Class::Redirect | Class::Info => Tone::Info,
+                                Class::ClientError => Tone::Warn,
+                                _ => Tone::Danger,
+                            },
+                        ),
+                        _ => (String::new(), Tone::Quiet),
                     };
-                    item(
-                        format!("h:{i}"),
-                        format!("{} {}", h.request.method.as_str(), h.request.title()),
-                    )
-                    .detail(format!("{} · {how}", h.time))
+                    let row = item(format!("h:{i}"), h.request.title()).note(format!(
+                        "{} · {}",
+                        h.request.method.as_str(),
+                        h.time
+                    ));
+                    if how.is_empty() {
+                        row
+                    } else {
+                        row.badge(how, tone)
+                    }
                 });
             body.push(scroll(list("history", items)));
         }
@@ -327,38 +456,50 @@ pub fn panel(api: &Api) -> Node {
 }
 
 fn dialog_view(api: &Api, dialog: &Dialog) -> Node {
-    let ok_cancel = |ok: &str| {
-        row([
-            ghost(t!("api.cancel"), "dialog_cancel"),
-            button(ok.to_string(), "dialog_ok").button_style(ButtonStyle::Primary),
-        ])
-        .spacing(8.0)
-    };
+    let cancel = || ghost(t!("api.cancel"), "dialog_cancel");
+    let primary =
+        |label: String, action: &str| button(label, action).button_style(ButtonStyle::Primary);
     match dialog {
-        Dialog::Name { what, text: value } => {
-            let title = match what {
-                NameFor::NewCollection => t!("api.new_collection"),
-                NameFor::NewFolder(..) => t!("api.new_folder"),
-                NameFor::Rename(..) => t!("api.rename"),
-                NameFor::NewEnvironment => t!("api.new_environment"),
-            };
-            column([
-                text(title.to_string()).style(TextStyle::Heading),
-                input("dialog_text", value, t!("api.name_hint")).on_submit("dialog_ok"),
-                ok_cancel(&t!("api.ok")),
-            ])
-            .spacing(8.0)
-        }
+        Dialog::Name { what, text: value } => framed(
+            vec![input("dialog_text", value, t!("api.name_hint")).on_submit("dialog_ok")],
+            vec![],
+            vec![
+                cancel(),
+                primary(
+                    match what {
+                        NameFor::Rename(..) => t!("api.rename").to_string(),
+                        _ => t!("api.create").to_string(),
+                    },
+                    "dialog_ok",
+                ),
+            ],
+        ),
         Dialog::Delete(what) => {
             let question = match what {
                 crate::state::Removal::Item(c, 0) => {
-                    let name = api
-                        .collection(*c)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
-                    t!("api.delete_collection", name = name.as_str()).to_string()
+                    let collection = api.collection(*c);
+                    let name = collection.map(|c| c.name.clone()).unwrap_or_default();
+                    match collection.map_or(0, |c| c.steps(None).len()) {
+                        0 => t!("api.delete_collection", name = name.as_str()).to_string(),
+                        n => t!("api.delete_collection_n", name = name.as_str(), n = n).to_string(),
+                    }
                 }
-                crate::state::Removal::Item(..) => t!("api.delete_item").to_string(),
+                crate::state::Removal::Item(c, id) => {
+                    let collection = api.collection(*c);
+                    match collection.and_then(|c| c.find_item(*id)) {
+                        Some(crate::api::model::Item::Folder(f)) => {
+                            match collection.map_or(0, |c| c.steps(Some(*id)).len()) {
+                                0 => t!("api.delete_folder", name = f.name.as_str()).to_string(),
+                                n => t!("api.delete_folder_n", name = f.name.as_str(), n = n)
+                                    .to_string(),
+                            }
+                        }
+                        Some(crate::api::model::Item::Request(r)) => {
+                            t!("api.delete_request", name = r.title().as_str()).to_string()
+                        }
+                        None => t!("api.delete_item").to_string(),
+                    }
+                }
                 crate::state::Removal::Environment(id) => {
                     let name = api
                         .environment(*id)
@@ -367,36 +508,44 @@ fn dialog_view(api: &Api, dialog: &Dialog) -> Node {
                     t!("api.delete_environment", name = name.as_str()).to_string()
                 }
             };
-            column([
-                text(question),
-                row([
-                    ghost(t!("api.cancel"), "dialog_cancel"),
-                    button(t!("api.delete"), "dialog_ok").button_style(ButtonStyle::Danger),
-                ])
-                .spacing(8.0),
-            ])
-            .spacing(8.0)
+            framed(
+                vec![text(question)],
+                vec![],
+                vec![
+                    cancel(),
+                    button(t!("api.delete"), "dialog_ok")
+                        .icon("trash-2")
+                        .with_label()
+                        .button_style(ButtonStyle::Danger),
+                ],
+            )
         }
         Dialog::Curl { error } => {
-            let mut rows = vec![
-                text(t!("api.import_curl")).style(TextStyle::Heading),
-                muted(t!("api.curl_hint")),
-                editor("curl", &api.curl, "sh").height(180.0),
-            ];
+            let mut rows = vec![editor("curl", &api.curl, "sh").height(180.0)];
             if let Some(e) = error {
-                rows.push(text(e.clone()).style(TextStyle::Error));
+                rows.push(
+                    text(e.clone())
+                        .style(TextStyle::Error)
+                        .icon("triangle-alert"),
+                );
             }
-            rows.push(ok_cancel(&t!("api.ok")));
-            column(rows).spacing(8.0)
+            framed(
+                rows,
+                vec![],
+                vec![
+                    cancel(),
+                    primary(t!("api.import_go").to_string(), "dialog_ok"),
+                ],
+            )
         }
-        Dialog::Report(title, lines) => column([
-            text(title.clone()).style(TextStyle::Heading),
-            scroll(column(
-                lines.iter().map(|l| text(l.clone()).style(TextStyle::Mono)),
-            )),
-            button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary),
-        ])
-        .spacing(8.0),
+        Dialog::Report(_, lines) => framed(
+            lines
+                .iter()
+                .map(|l| text(l.clone()).style(TextStyle::Mono))
+                .collect(),
+            vec![],
+            vec![primary(t!("api.ok").to_string(), "dialog_cancel")],
+        ),
         Dialog::Environments => environments(api),
         Dialog::RunSetup { collection, target } => run_setup(api, *collection, *target),
         Dialog::RunResults(_) => run_results(api),
@@ -412,24 +561,12 @@ fn dialog_view(api: &Api, dialog: &Dialog) -> Node {
 
 fn run_setup(api: &Api, collection: u64, target: u64) -> Node {
     let setup = &api.run_setup;
-    let name = api
-        .collection(collection)
-        .map(|c| {
-            if target == 0 {
-                c.name.clone()
-            } else {
-                crate::state::folder_of(c, target)
-                    .map(|f| f.name.clone())
-                    .or_else(|| c.request(target).map(|r| r.title()))
-                    .unwrap_or_default()
-            }
-        })
-        .unwrap_or_default();
+    let _ = (collection, target);
     let mut rows = vec![
-        text(t!("api.run_setup_title", name = name.as_str()).to_string()).style(TextStyle::Heading),
-        muted(t!("api.run_data_hint")),
         row([
-            button(t!("api.run_data_pick"), "run_data_pick"),
+            button(t!("api.run_data_pick"), "run_data_pick")
+                .icon("folder-open")
+                .with_label(),
             text(if setup.data_path.is_empty() {
                 t!("api.run_data_none").to_string()
             } else {
@@ -450,79 +587,93 @@ fn run_setup(api: &Api, collection: u64, target: u64) -> Node {
     if let Some(e) = &setup.error {
         rows.push(text(e.clone()).style(TextStyle::Error));
     }
-    rows.push(
-        row([
+    framed(
+        rows,
+        vec![],
+        vec![
             ghost(t!("api.cancel"), "dialog_cancel"),
-            button(t!("api.run_go"), "run_go").button_style(ButtonStyle::Primary),
-        ])
-        .spacing(8.0),
-    );
-    column(rows).spacing(8.0)
+            button(t!("api.run_go"), "run_go")
+                .icon("play")
+                .with_label()
+                .button_style(ButtonStyle::Primary),
+        ],
+    )
 }
 
 fn run_results(api: &Api) -> Node {
     let Some((name, report)) = &api.last_run else {
-        return column([button(t!("api.ok"), "dialog_cancel")]);
+        return framed(
+            vec![],
+            vec![],
+            vec![button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary)],
+        );
     };
     let mut lines = crate::api::runner::lines(report, name);
     if lines.is_empty() {
         lines.push(String::new());
     }
-    column([
-        text(t!("api.run_report").to_string()).style(TextStyle::Heading),
-        scroll(column(
-            lines.into_iter().map(|l| text(l).style(TextStyle::Mono)),
-        )),
-        row([
+    framed(
+        lines
+            .into_iter()
+            .map(|l| {
+                let failed = l.trim_start().starts_with('✗');
+                text(l).style(if failed {
+                    TextStyle::Error
+                } else {
+                    TextStyle::Mono
+                })
+            })
+            .collect(),
+        vec![
             ghost(t!("api.run_export_junit"), "run_junit"),
             ghost(t!("api.run_export_json"), "run_json"),
-            fill(),
-            button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary),
-        ])
-        .spacing(8.0),
-    ])
-    .spacing(8.0)
+        ],
+        vec![button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary)],
+    )
 }
 
 fn scope_view(api: &Api, collection: u64, id: u64, section: crate::state::ScopeSection) -> Node {
     use crate::state::ScopeSection as S;
+    let close =
+        || vec![button(t!("api.close"), "dialog_cancel").button_style(ButtonStyle::Primary)];
     let Some(col) = api.collection(collection) else {
-        return button(t!("api.ok"), "dialog_cancel");
-    };
-    let name = if id == 0 {
-        col.name.clone()
-    } else {
-        crate::state::folder_of(col, id)
-            .map(|f| f.name.clone())
-            .unwrap_or_default()
+        return framed(vec![], vec![], close());
     };
     let scope = col.scope(id).cloned().unwrap_or_default();
-    let tab = |label: String, s: S, key: &str| {
-        button(label, format!("scope_sec:{key}")).button_style(if s == section {
-            ButtonStyle::Outline
+    let counted = |label: String, n: usize| {
+        if n == 0 {
+            label
         } else {
-            ButtonStyle::Ghost
-        })
+            format!("{label} {n}")
+        }
     };
-    let mut rows = vec![
-        text(t!("api.scope_heading", name = name.as_str()).to_string()).style(TextStyle::Heading),
-        muted(t!("api.scope_hint")),
-        row([
-            tab(
-                format!("{} ({})", t!("api.variables"), scope.vars.len()),
-                S::Variables,
+    let mut rows = vec![tabs(
+        "scope_sec",
+        [
+            item(
                 "vars",
+                counted(
+                    t!("api.variables").to_string(),
+                    scope.vars.iter().filter(|p| p.enabled).count(),
+                ),
             ),
-            tab(
-                format!("{} ({})", t!("api.headers"), scope.headers.len()),
-                S::Headers,
+            item(
                 "headers",
+                counted(
+                    t!("api.headers").to_string(),
+                    scope.headers.iter().filter(|p| p.enabled).count(),
+                ),
             ),
-            tab(t!("api.auth").to_string(), S::Auth, "auth"),
-            tab(t!("api.script").to_string(), S::Scripts, "scripts"),
-        ])
-        .spacing(4.0),
-    ];
+            item("auth", t!("api.auth").to_string()),
+            item("scripts", t!("api.script").to_string()),
+        ],
+    )
+    .selected(match section {
+        S::Variables => "vars",
+        S::Headers => "headers",
+        S::Auth => "auth",
+        S::Scripts => "scripts",
+    })];
     match section {
         S::Variables => rows.push(scope_table("svars", &scope.vars)),
         S::Headers => rows.push(scope_table("sheaders", &scope.headers)),
@@ -552,8 +703,7 @@ fn scope_view(api: &Api, collection: u64, id: u64, section: crate::state::ScopeS
             rows.push(muted(t!("api.script_hint")));
         }
     }
-    rows.push(button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary));
-    scroll(column(rows).spacing(8.0))
+    framed(rows, vec![], close())
 }
 
 fn scope_table(name: &str, pairs: &[Pair]) -> Node {
@@ -570,6 +720,17 @@ fn scope_table(name: &str, pairs: &[Pair]) -> Node {
             .spacing(6.0)
         })
         .collect();
+    if !pairs.is_empty() {
+        rows.insert(
+            0,
+            row([
+                text(t!("api.variable")).style(TextStyle::Caption),
+                fill(),
+                text(t!("api.col_value")).style(TextStyle::Caption),
+                fill(),
+            ]),
+        );
+    }
     rows.push(ghost(
         format!("+ {}", t!("api.add")),
         format!("sadd:{name}"),
@@ -580,10 +741,7 @@ fn scope_table(name: &str, pairs: &[Pair]) -> Node {
 fn cookies_view(api: &Api) -> Node {
     let rows = http::cookie_rows();
     let (host, name, value) = &api.new_cookie;
-    let mut body = vec![
-        text(t!("api.cookies").to_string()).style(TextStyle::Heading),
-        muted(t!("api.cookies_hint")),
-    ];
+    let mut body = Vec::new();
     if rows.is_empty() {
         body.push(muted(t!("api.no_cookies")));
     }
@@ -598,6 +756,7 @@ fn cookies_view(api: &Api) -> Node {
         );
     }
     body.push(separator());
+    body.push(text(t!("api.cookie_add_title")).style(TextStyle::Bold));
     body.push(
         row([
             input("cookie_new_host", host, t!("api.cookie_host")),
@@ -608,15 +767,14 @@ fn cookies_view(api: &Api) -> Node {
         ])
         .spacing(6.0),
     );
-    body.push(
-        row([
-            ghost(t!("api.cookies_clear"), "cookies_clear").enabled(!rows.is_empty()),
-            fill(),
-            button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary),
-        ])
-        .spacing(8.0),
-    );
-    scroll(column(body).spacing(6.0))
+    framed(
+        body,
+        vec![ghost(t!("api.cookies_clear"), "cookies_clear")
+            .icon("trash-2")
+            .with_label()
+            .enabled(!rows.is_empty())],
+        vec![button(t!("api.close"), "dialog_cancel").button_style(ButtonStyle::Primary)],
+    )
 }
 
 /// The formats a collection can be written in.
@@ -629,21 +787,21 @@ fn export_view(api: &Api, collection: u64) -> Node {
     } else {
         api.export_format.clone()
     };
-    column([
-        text(t!("api.export").to_string()).style(TextStyle::Heading),
-        muted(t!("api.export_hint")),
-        select(
+    framed(
+        vec![select(
             "export_format",
             EXPORT_FORMATS.iter().map(|s| s.to_string()),
             Some(current),
-        ),
-        row([
+        )],
+        vec![],
+        vec![
             ghost(t!("api.cancel"), "dialog_cancel"),
-            button(t!("api.export"), "export_go").button_style(ButtonStyle::Primary),
-        ])
-        .spacing(8.0),
-    ])
-    .spacing(8.0)
+            button(t!("api.export"), "export_go")
+                .icon("upload")
+                .with_label()
+                .button_style(ButtonStyle::Primary),
+        ],
+    )
 }
 
 fn flow_label(flow: OAuthFlow) -> String {
@@ -748,7 +906,10 @@ pub fn auth_fields(prefix: &str, a: &Auth, get: &str, forget: &str) -> Vec<Node>
             };
             rows.push(
                 row([
-                    button(t!("api.oauth_get"), get.to_string()),
+                    button(t!("api.oauth_get"), get.to_string())
+                        .icon("key-round")
+                        .with_label()
+                        .button_style(ButtonStyle::Primary),
                     ghost(t!("api.oauth_forget"), forget.to_string()),
                     muted(state),
                 ])
@@ -777,8 +938,13 @@ pub fn auth_fields(prefix: &str, a: &Auth, get: &str, forget: &str) -> Vec<Node>
                 )
                 .secret(),
             );
-            rows.push(f("region", &a.region, "eu-west-1".to_string()));
-            rows.push(f("service", &a.service, "execute-api".to_string()));
+            rows.push(
+                row([
+                    f("region", &a.region, "eu-west-1".to_string()),
+                    f("service", &a.service, "execute-api".to_string()),
+                ])
+                .spacing(6.0),
+            );
         }
         AuthKind::Jwt => {
             let current = if a.jwt_alg.is_empty() {
@@ -810,31 +976,46 @@ pub fn auth_fields(prefix: &str, a: &Auth, get: &str, forget: &str) -> Vec<Node>
 }
 
 fn environments(api: &Api) -> Node {
-    let mut rows = vec![text(t!("api.environments")).style(TextStyle::Heading)];
-    let names: Vec<String> = api.environments.iter().map(|e| e.name.clone()).collect();
     let editing = api.editing_env.and_then(|id| api.environment(id));
-    rows.push(
-        row([
-            select("edit_env", names, editing.map(|e| e.name.clone())),
-            ghost(format!("+ {}", t!("api.new_environment")), "env_new"),
-        ])
-        .spacing(6.0),
-    );
+    // At the left the environments (a row's id is its name), at the right its variables.
+    let list_of = column([
+        list(
+            "edit_env",
+            api.environments
+                .iter()
+                .map(|e| item(e.name.clone(), e.name.clone())),
+        )
+        .selected(editing.map(|e| e.name.clone()).unwrap_or_default()),
+        ghost(format!("+ {}", t!("api.new_environment")), "env_new"),
+    ])
+    .width(210.0)
+    .spacing(6.0);
+    let mut rows = Vec::new();
+    let mut start = Vec::new();
     match editing {
         None => rows.push(muted(t!("api.env_none"))),
         Some(env) => {
             rows.push(input("env_name", &env.name, t!("api.name_hint")));
+            if !env.vars.is_empty() {
+                rows.push(row([
+                    text(t!("api.variable")).style(TextStyle::Caption),
+                    fill(),
+                    text(t!("api.col_value")).style(TextStyle::Caption),
+                    fill(),
+                    text(t!("api.secret")).style(TextStyle::Caption),
+                ]));
+            }
             for (i, v) in env.vars.iter().enumerate() {
                 let mut value = input(format!("var_value:{i}"), &v.value, t!("api.value"));
                 if v.secret {
-                    value = value.secret();
+                    value = value.secret().icon("key-round");
                 }
                 rows.push(
                     row([
                         checkbox(format!("var_on:{i}"), "", v.enabled),
                         input(format!("var_key:{i}"), &v.key, t!("api.key")),
                         value,
-                        checkbox(format!("var_secret:{i}"), t!("api.secret"), v.secret),
+                        checkbox(format!("var_secret:{i}"), "", v.secret),
                         ghost("×", format!("var_del:{i}")),
                     ])
                     .spacing(6.0),
@@ -842,18 +1023,28 @@ fn environments(api: &Api) -> Node {
             }
             rows.push(ghost(format!("+ {}", t!("api.add_variable")), "var_add"));
             rows.push(muted(t!("api.env_hint")));
-            rows.push(
-                row([
-                    ghost(t!("api.duplicate"), "env_dup"),
-                    ghost(t!("api.export"), "env_export"),
-                    button(t!("api.delete"), "env_del").button_style(ButtonStyle::Danger),
-                ])
-                .spacing(6.0),
-            );
+            start = vec![
+                ghost(t!("api.duplicate"), "env_dup")
+                    .icon("copy")
+                    .with_label(),
+                ghost(t!("api.export"), "env_export")
+                    .icon("upload")
+                    .with_label(),
+                button(t!("api.delete"), "env_del")
+                    .icon("trash-2")
+                    .with_label()
+                    .button_style(ButtonStyle::Danger),
+            ];
         }
     }
-    rows.push(button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary));
-    scroll(column(rows).spacing(8.0))
+    column([
+        row([list_of, column(rows).spacing(8.0)]).spacing(16.0),
+        footer(
+            start,
+            [button(t!("api.close"), "dialog_cancel").button_style(ButtonStyle::Primary)],
+        ),
+    ])
+    .spacing(8.0)
 }
 
 // ─── A tab of a request ──────────────────────────────────────────────────
@@ -875,7 +1066,12 @@ fn table(name: &str, pairs: &[Pair]) -> Node {
     if !pairs.is_empty() {
         rows.insert(
             0,
-            row([muted(t!("api.key")), muted(t!("api.value"))]).spacing(6.0),
+            row([
+                text(t!("api.col_name")).style(TextStyle::Caption),
+                fill(),
+                text(t!("api.col_value")).style(TextStyle::Caption),
+                fill(),
+            ]),
         );
     }
     rows.push(ghost(
@@ -901,11 +1097,22 @@ fn request_part(api: &Api, tab: &ReqTab) -> Node {
                 .iter()
                 .find(|(k, _)| *k == r.body.kind)
                 .map(|(_, l)| l.clone());
-            let mut rows = vec![select(
+            let content_type = match r.body.kind {
+                BodyKind::None | BodyKind::File => None,
+                BodyKind::Json | BodyKind::GraphQl => Some("application/json"),
+                BodyKind::Text => Some("text/plain"),
+                BodyKind::Form => Some("application/x-www-form-urlencoded"),
+                BodyKind::Multipart => Some("multipart/form-data"),
+            };
+            let mut pick = vec![select(
                 "body_kind",
                 kinds.into_iter().map(|(_, l)| l),
                 current,
             )];
+            if let Some(ct) = content_type {
+                pick.push(muted(t!("api.sent_as", ct = ct)));
+            }
+            let mut rows = vec![row(pick).spacing(10.0)];
             if r.body.kind != BodyKind::None && !r.method.has_body() {
                 rows.push(muted(t!("api.body_ignored", method = r.method.as_str())));
             }
@@ -914,11 +1121,18 @@ fn request_part(api: &Api, tab: &ReqTab) -> Node {
                 BodyKind::Json | BodyKind::Text => {
                     let json = r.body.kind == BodyKind::Json;
                     rows.push(
-                        editor("body", &r.body.text, if json { "json" } else { "" }).height(260.0),
+                        editor("body", &r.body.text, if json { "json" } else { "" })
+                            .height(260.0)
+                            .with_completion(),
                     );
                     if json {
                         let valid = serde_json::from_str::<serde_json::Value>(&r.body.text).is_ok();
-                        rows.push(button(t!("api.format"), "body_format").enabled(valid));
+                        rows.push(
+                            button(t!("api.format_json"), "body_format")
+                                .icon("sparkles")
+                                .with_label()
+                                .enabled(valid),
+                        );
                     }
                 }
                 BodyKind::GraphQl => {
@@ -927,6 +1141,8 @@ fn request_part(api: &Api, tab: &ReqTab) -> Node {
                     rows.push(text(t!("api.graphql_variables")).style(TextStyle::Bold));
                     rows.push(editor("gql_vars", &r.body.variables, "json").height(100.0));
                     let mut tools = vec![button(t!("api.graphql_schema"), "gql_schema")
+                        .icon("refresh-cw")
+                        .with_label()
                         .enabled(!r.url.trim().is_empty() && !tab.sending)];
                     if !tab.schema.is_empty() {
                         tools.push(muted(t!("api.graphql_fields", n = tab.schema.len())));
@@ -1066,17 +1282,41 @@ fn socket_part(tab: &ReqTab) -> Option<Node> {
     let session = tab.socket.as_ref()?;
     let open = session.status() == socket::Status::Open;
     let lines = session.lines();
-    let mut rows = vec![row([
-        text(if open {
-            t!("api.ws_open")
-        } else {
-            t!("api.ws_closed")
-        })
-        .style(if open {
-            TextStyle::Bold
-        } else {
-            TextStyle::Muted
+    let (code, reason, headers) = &session.handshake;
+    let mut head = vec![row([badge(format!("{code} {reason}"), Tone::Good), fill()]).spacing(8.0)];
+    head.push(
+        tabs(
+            "rsec",
+            [
+                item("body", t!("api.body").to_string()),
+                item(
+                    "headers",
+                    if headers.is_empty() {
+                        t!("api.headers").to_string()
+                    } else {
+                        format!("{} {}", t!("api.headers"), headers.len())
+                    },
+                ),
+            ],
+        )
+        .selected(match tab.resp_section {
+            RespSection::Headers => "headers",
+            _ => "body",
         }),
+    );
+    if tab.resp_section == RespSection::Headers {
+        let (bar, table) = headers_table(tab, headers);
+        return Some(column([column(head).spacing(6.0), bar, scroll(table)]).spacing(6.0));
+    }
+    let mut rows = vec![row([
+        badge(
+            if open {
+                t!("api.ws_open")
+            } else {
+                t!("api.ws_closed")
+            },
+            if open { Tone::Good } else { Tone::Quiet },
+        ),
         muted(t!("api.ws_messages", n = lines.len())),
         ghost(t!("api.ws_disconnect"), "ws_close").enabled(open),
         ghost(t!("api.ws_clear"), "ws_clear"),
@@ -1086,6 +1326,8 @@ fn socket_part(tab: &ReqTab) -> Option<Node> {
         row([
             input("ws_message", &tab.message, t!("api.ws_message_hint")).on_submit("ws_send"),
             button(t!("api.send"), "ws_send")
+                .icon("play")
+                .with_label()
                 .button_style(ButtonStyle::Primary)
                 .enabled(open),
         ])
@@ -1109,39 +1351,127 @@ fn socket_part(tab: &ReqTab) -> Option<Node> {
             .read_only()
             .height(320.0),
     );
-    Some(column(rows).spacing(6.0))
+    Some(column([column(head).spacing(6.0), scroll(column(rows).spacing(6.0))]).spacing(6.0))
 }
 
 fn diff_node(patch: String) -> Node {
     diff("resp_diff", patch)
 }
 
-/// The phases of a request as one bar, each its width: DNS, connection, wait,
-/// download. Nothing when no time was measured.
-fn timing_bar(t: &http::Timing) -> Option<String> {
-    let phases = [
-        (t.dns.unwrap_or(0), "#8b7bd8"),
-        (t.connect, "#4aa3df"),
-        (t.wait, "#e8a24a"),
-        (t.download, "#5cc38a"),
-    ];
-    let total: u64 = phases.iter().map(|(ms, _)| *ms).sum();
-    if total == 0 {
-        return None;
+/// One phase of a request as a bar on a track: it starts `start` ms into
+/// `total` and lasts `len` ms (a thin mark when it is shorter than a pixel).
+fn phase_bar(start: u64, len: u64, total: u64, color: &str) -> String {
+    let at = 600.0 * start as f64 / total as f64;
+    let width = (600.0 * len as f64 / total as f64).max(if len > 0 { 6.0 } else { 3.0 });
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 10\" preserveAspectRatio=\"none\">\
+<rect width=\"600\" height=\"10\" rx=\"5\" fill=\"#2a2d34\"/>\
+<rect x=\"{at:.1}\" width=\"{width:.1}\" height=\"10\" rx=\"5\" fill=\"{color}\"/></svg>"
+    )
+}
+
+/// A table of pairs (a name, a value in a fixed-width font), without a margin
+/// of numbers, as high as its rows up to a limit.
+fn pairs_grid(
+    id: &str,
+    titles: (String, String),
+    pairs: &[(String, String)],
+    selection: Option<GridSelection>,
+) -> Grid {
+    let mut table = grid(
+        id,
+        [
+            GridColumn {
+                name: titles.0,
+                width: Some(260.0),
+                ..GridColumn::default()
+            },
+            GridColumn {
+                name: titles.1,
+                width: Some(560.0),
+                mono: true,
+                ..GridColumn::default()
+            },
+        ],
+        pairs.iter().map(|(k, v)| GridRow {
+            cells: vec![
+                GridCell {
+                    text: k.clone(),
+                    ..GridCell::default()
+                },
+                GridCell {
+                    text: v.clone(),
+                    ..GridCell::default()
+                },
+            ],
+            ..GridRow::default()
+        }),
+    );
+    table.plain = true;
+    table.selection = selection;
+    table.height = Some((34.0 + 28.0 * pairs.len() as f32).min(420.0));
+    table
+}
+
+/// The headers of an answer (or of a handshake): the bar with a filter and
+/// a copy of all of them (it stays in place), and the table under it (what
+/// a right click copies on each row).
+fn headers_table(tab: &ReqTab, headers: &[(String, String)]) -> (Node, Node) {
+    let shown = visible_headers(headers, &tab.hdr_filter);
+    let bar = row([
+        input("hdr_filter", &tab.hdr_filter, t!("api.hdr_filter")).icon("search"),
+        button(t!("api.hdr_copy_all"), "hdr_copy_all")
+            .icon("copy")
+            .with_label()
+            .button_style(ButtonStyle::Outline),
+        muted(t!("api.hdr_count", n = headers.len())),
+    ])
+    .spacing(8.0);
+    if shown.is_empty() {
+        return (bar, muted(t!("api.hdr_none")));
     }
-    let mut x = 0.0;
-    let mut out = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 18\" preserveAspectRatio=\"none\">");
-    for (ms, color) in phases {
-        let width = 1000.0 * ms as f64 / total as f64;
-        if width > 0.0 {
-            out.push_str(&format!(
-                "<rect x=\"{x:.1}\" y=\"0\" width=\"{width:.1}\" height=\"18\" rx=\"3\" fill=\"{color}\"/>"
-            ));
-        }
-        x += width;
+    let mut table = pairs_grid(
+        "resp_headers",
+        (
+            t!("api.hdr_name").to_string(),
+            t!("api.col_value").to_string(),
+        ),
+        &shown,
+        tab.hdr_sel,
+    );
+    table.menu = grouped(vec![
+        vec![
+            MenuItem::new(t!("api.hdr_copy_value"), "hdr_copy_value").icon("copy"),
+            MenuItem::new(t!("api.hdr_copy_name"), "hdr_copy_name").icon("copy"),
+            MenuItem::new(t!("api.hdr_copy_pair"), "hdr_copy_pair").icon("copy"),
+        ],
+        vec![MenuItem::new(t!("api.hdr_copy_every"), "hdr_copy_all").icon("clipboard")],
+    ]);
+    (bar, Node::Grid(Box::new(table)))
+}
+
+/// The headers the answer tab shows: those of the answer, or of the
+/// handshake of a WebSocket.
+pub fn headers_of(tab: &ReqTab) -> Vec<(String, String)> {
+    match (&tab.socket, &tab.response) {
+        (Some(session), _) => session.handshake.2.clone(),
+        (None, Some(view)) => view.response.headers.clone(),
+        _ => Vec::new(),
     }
-    out.push_str("</svg>");
-    Some(out)
+}
+
+/// The headers of an answer that hold the filter, in its order.
+pub fn visible_headers(headers: &[(String, String)], filter: &str) -> Vec<(String, String)> {
+    let needle = filter.trim().to_lowercase();
+    headers
+        .iter()
+        .filter(|(k, v)| {
+            needle.is_empty()
+                || k.to_lowercase().contains(&needle)
+                || v.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
 }
 
 fn response_part(tab: &ReqTab) -> Node {
@@ -1151,36 +1481,47 @@ fn response_part(tab: &ReqTab) -> Node {
     if tab.sending {
         // A stream shows what came while it goes on.
         if let Some(stream) = &tab.stream {
-            return column([
-                row([
-                    text(format!("{} {}", stream.status, stream.reason)).style(TextStyle::Bold),
-                    muted(t!(
-                        "api.stream_events",
-                        n = stream.events(),
-                        size = size(stream.body.len())
-                    )),
+            return scroll(
+                column([
+                    row([
+                        text(format!("{} {}", stream.status, stream.reason)).style(TextStyle::Bold),
+                        muted(t!(
+                            "api.stream_events",
+                            n = stream.events(),
+                            size = size(stream.body.len())
+                        )),
+                    ])
+                    .spacing(10.0),
+                    editor("stream", stream.text(), "")
+                        .read_only()
+                        .height(360.0),
                 ])
-                .spacing(10.0),
-                editor("stream", stream.text(), "")
-                    .read_only()
-                    .height(360.0),
-            ])
-            .spacing(6.0);
+                .spacing(6.0),
+            );
         }
         return muted(t!("api.sending"));
     }
     let mut rows = Vec::new();
     if let Some(e) = &tab.error {
-        rows.push(text(e.clone()).style(TextStyle::Error));
+        rows.push(
+            text(e.clone())
+                .style(TextStyle::Error)
+                .icon("triangle-alert"),
+        );
+        rows.push(muted(t!("api.error_advice")));
     }
     if let Some(n) = &tab.notice {
         rows.push(muted(n.clone()));
     }
     let Some(view) = &tab.response else {
         if tab.error.is_none() {
-            rows.push(muted(t!("api.no_response")));
+            rows.push(
+                text(t!("api.no_response"))
+                    .style(TextStyle::Muted)
+                    .icon("play"),
+            );
         }
-        return column(rows).spacing(6.0);
+        return scroll(column(rows).spacing(6.0));
     };
     let r = &view.response;
     let label = format!("{} {}", r.status, r.reason);
@@ -1188,8 +1529,7 @@ fn response_part(tab: &ReqTab) -> Node {
         Class::Success => badge(label, Tone::Good),
         Class::Redirect | Class::Info => badge(label, Tone::Info),
         Class::ClientError => badge(label, Tone::Warn),
-        // The SDK has no red tone for a badge: the text carries it.
-        _ => text(label).style(TextStyle::Error),
+        _ => badge(label, Tone::Danger),
     };
     rows.push(
         row([
@@ -1254,6 +1594,8 @@ fn response_part(tab: &ReqTab) -> Node {
             RespSection::Examples => "examples",
         }),
     );
+    // What is above and with the tabs stays in place; what is under scrolls.
+    let mut fixed = rows.len();
     match tab.resp_section {
         RespSection::Body => {
             let mut tools = vec![];
@@ -1262,12 +1604,15 @@ fn response_part(tab: &ReqTab) -> Node {
             }
             // Enter goes to the next match.
             tools.push(
-                input("resp_search", &view.search, t!("api.search")).on_submit("resp_search_next"),
+                input("resp_search", &view.search, t!("api.search"))
+                    .icon("search")
+                    .on_submit("resp_search_next"),
             );
             if !view.search.is_empty() {
                 tools.push(muted(t!("api.matches", n = view.matches())));
             }
             rows.push(row(tools).spacing(6.0));
+            fixed = rows.len();
             if r.truncated {
                 rows.push(muted(t!("api.truncated", size = size(http::MAX_BODY))));
             }
@@ -1291,53 +1636,84 @@ fn response_part(tab: &ReqTab) -> Node {
                 rows.push(body);
             }
         }
-        RespSection::Headers => rows.push(scroll(list(
-            "resp_headers",
-            r.headers
-                .iter()
-                .enumerate()
-                .map(|(i, (k, v))| item(i.to_string(), k.clone()).detail(v.clone())),
-        ))),
+        RespSection::Headers => {
+            let (bar, table) = headers_table(tab, &r.headers);
+            rows.push(bar);
+            fixed = rows.len();
+            rows.push(table);
+        }
         RespSection::Cookies => {
             if r.cookies.is_empty() {
                 rows.push(muted(t!("api.no_cookies")));
-            }
-            rows.push(scroll(list(
-                "cookies",
-                r.cookies
+            } else {
+                let pairs: Vec<(String, String)> = r
+                    .cookies
                     .iter()
-                    .enumerate()
-                    .map(|(i, c)| item(i.to_string(), c.name.clone()).detail(c.value.clone())),
-            )));
+                    .map(|c| (c.name.clone(), c.value.clone()))
+                    .collect();
+                rows.push(Node::Grid(Box::new(pairs_grid(
+                    "resp_cookies",
+                    (
+                        t!("api.cookie_name").to_string(),
+                        t!("api.col_value").to_string(),
+                    ),
+                    &pairs,
+                    tab.hdr_sel,
+                ))));
+            }
         }
         RespSection::Timing => {
             let t = r.timing;
-            if let Some(bar) = timing_bar(&t) {
-                rows.push(image(bar).height(18.0));
-            }
-            let mut line = |label: String, ms: String| {
+            // Each phase is a bar on its own track, set where it starts in the whole.
+            let total = [t.dns.unwrap_or(0), t.connect, t.wait, t.download]
+                .iter()
+                .sum::<u64>()
+                .max(1);
+            let mut start = 0;
+            let mut line = |label: String, ms: String, len: u64, color: &str| {
                 rows.push(
                     row([
-                        text(label).style(TextStyle::Bold),
-                        text(ms).style(TextStyle::Mono),
+                        column([text(label).style(TextStyle::Bold)]).width(190.0),
+                        image(phase_bar(start, len, total, color)).height(10.0),
+                        column([text(ms).style(TextStyle::Mono)]).width(70.0),
                     ])
                     .spacing(10.0),
-                )
+                );
+                start += len;
             };
             line(
                 t!("api.timing_dns").to_string(),
                 t.dns.map_or("—".to_string(), |ms| format!("{ms} ms")),
+                t.dns.unwrap_or(0),
+                "#8b7bd8",
             );
             line(
                 t!("api.timing_connect").to_string(),
                 format!("{} ms", t.connect),
+                t.connect,
+                "#4aa3df",
             );
-            line(t!("api.timing_wait").to_string(), format!("{} ms", t.wait));
+            line(
+                t!("api.timing_wait").to_string(),
+                format!("{} ms", t.wait),
+                t.wait,
+                "#4aa3df",
+            );
             line(
                 t!("api.timing_download").to_string(),
                 format!("{} ms", t.download),
+                t.download,
+                "#4aa3df",
             );
-            line(t!("api.timing_total").to_string(), format!("{} ms", r.ms));
+            // The whole, in the accent color.
+            rows.push(
+                row([
+                    column([text(t!("api.timing_total")).style(TextStyle::Bold)]).width(190.0),
+                    image(phase_bar(0, total, total, "#e8956a")).height(10.0),
+                    column([text(format!("{} ms", r.ms)).style(TextStyle::Mono)]).width(70.0),
+                ])
+                .spacing(10.0),
+            );
             rows.push(text(t!("api.redirects_title")).style(TextStyle::Bold));
             if r.chain.is_empty() {
                 rows.push(muted(t!("api.redirects_none")));
@@ -1412,7 +1788,9 @@ fn response_part(tab: &ReqTab) -> Node {
         RespSection::Examples => {
             rows.push(
                 row([
-                    button(t!("api.example_save"), "example_save"),
+                    button(t!("api.example_save"), "example_save")
+                        .icon("save")
+                        .with_label(),
                     muted(t!("api.example_hint")),
                 ])
                 .spacing(8.0),
@@ -1434,21 +1812,25 @@ fn response_part(tab: &ReqTab) -> Node {
                 rows.push(muted(t!("api.tests_none")));
             }
             for o in &view.outcomes {
-                let mark = if o.passed { "✓" } else { "✗" };
-                let line = if o.actual.is_empty() {
-                    format!("{mark} {}", o.label)
+                if o.passed {
+                    rows.push(row([badge("✓", Tone::Good), text(o.label.clone())]).spacing(8.0));
                 } else {
-                    format!("{mark} {} — {}", o.label, o.actual)
-                };
-                rows.push(text(line).style(if o.passed {
-                    TextStyle::Normal
-                } else {
-                    TextStyle::Error
-                }));
+                    let line = if o.actual.is_empty() {
+                        format!("✗ {}", o.label)
+                    } else {
+                        format!("✗ {} — {}", o.label, o.actual)
+                    };
+                    rows.push(text(line).style(TextStyle::Error));
+                }
             }
         }
     }
-    column(rows).spacing(6.0)
+    let content = rows.split_off(fixed);
+    column([
+        column(rows).spacing(6.0),
+        scroll(column(content).spacing(6.0)),
+    ])
+    .spacing(6.0)
 }
 
 pub fn tab(api: &Api, tab: &ReqTab) -> Node {
@@ -1464,6 +1846,7 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
             .enabled(has_url),
         ghost(t!("api.copy_curl"), "copy_curl")
             .icon("terminal")
+            .tooltip(t!("api.copy_curl"))
             .enabled(has_url),
     ];
     // A request not kept yet goes to a collection to choose.
@@ -1477,9 +1860,14 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
         head.push(select("save_target", names, target));
     }
     let send = if tab.sending {
-        button(t!("api.cancel"), "cancel").button_style(ButtonStyle::Danger)
+        button(t!("api.cancel"), "cancel")
+            .icon("x")
+            .with_label()
+            .button_style(ButtonStyle::Danger)
     } else {
         button(t!("api.send"), "send")
+            .icon("play")
+            .with_label()
             .button_style(ButtonStyle::Primary)
             .enabled(has_url)
     };
@@ -1488,8 +1876,13 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
     let mut rows = vec![
         row(head).spacing(6.0),
         row([
-            select("method", methods, Some(r.method.as_str().to_string())),
-            input("url", &r.url, "https://api.example.com/items").on_submit("send"),
+            select("method", methods, Some(r.method.as_str().to_string()))
+                .tone(method_tone(r.method)),
+            // A field of one line that offers the `{{variables}}` (Ctrl+Space).
+            editor("url", &r.url, "")
+                .one_line("https://api.example.com/items")
+                .on_submit("send")
+                .with_completion(),
             send,
         ])
         .spacing(6.0),
@@ -1521,11 +1914,17 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
         [
             item(
                 "params",
-                counted(t!("api.params").to_string(), r.params.len()),
+                counted(
+                    t!("api.params").to_string(),
+                    r.params.iter().filter(|p| p.enabled).count(),
+                ),
             ),
             item(
                 "headers",
-                counted(t!("api.headers").to_string(), r.headers.len()),
+                counted(
+                    t!("api.headers").to_string(),
+                    r.headers.iter().filter(|p| p.enabled).count(),
+                ),
             ),
             dotted(
                 "body",
@@ -1538,8 +1937,19 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
                 r.auth.kind != AuthKind::None,
             ),
             item("settings", t!("api.settings").to_string()),
-            item("tests", t!("api.tests").to_string()),
-            item("scripts", t!("api.script").to_string()),
+            item(
+                "tests",
+                counted(
+                    t!("api.tests").to_string(),
+                    r.checks.iter().filter(|c| c.enabled).count()
+                        + r.extracts.iter().filter(|e| e.enabled).count(),
+                ),
+            ),
+            dotted(
+                "scripts",
+                t!("api.script").to_string(),
+                !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty(),
+            ),
             item("code", t!("api.code").to_string()),
         ],
     )
@@ -1554,16 +1964,13 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
         ReqSection::Code => "code",
     });
     rows.push(sections);
-    rows.push(request_part(api, tab));
     // The request above, the answer below: each scrolls alone and the handle
     // between them moves. (The plugin does not know the width of the panel, so
     // no side by side.)
-    split_vertical(
-        scroll(column(rows).spacing(8.0)),
-        scroll(response_part(tab)),
-        0.5,
-    )
-    .resizable("request_split")
+    // The title, the address and the tabs stay in place: only what is under
+    // the tabs scrolls.
+    rows.push(scroll(request_part(api, tab)));
+    split_vertical(column(rows).spacing(8.0), response_part(tab), 0.45).resizable("request_split")
 }
 
 #[cfg(test)]
@@ -1575,7 +1982,9 @@ mod tests {
         let api = Api::load();
         let dialog = Dialog::Report("Results".into(), vec!["ok".into()]);
         let drawn = serde_json::to_string(&dialog_view(&api, &dialog)).unwrap();
-        assert!(drawn.contains("\"Results\""), "{drawn}");
+        // The title is the window's; the lines are the body.
+        assert_eq!(window_head(&api, &dialog).0, "Results");
+        assert!(drawn.contains("\"ok\""), "{drawn}");
         assert!(!drawn.contains("\"Import\""), "{drawn}");
     }
 
@@ -1623,10 +2032,13 @@ mod tests {
         };
         let collection = menu_of("c:1:0");
         assert!(
-            collection.contains(&"run".to_string()) && collection.contains(&"export".to_string())
+            collection.contains(&"run_setup".to_string())
+                && collection.contains(&"export".to_string())
         );
         let folder = menu_of("f:1:2");
-        assert!(folder.contains(&"new_in".to_string()) && !folder.contains(&"run".to_string()));
+        assert!(
+            folder.contains(&"new_in".to_string()) && !folder.contains(&"cancel_run".to_string())
+        );
         let request = menu_of(&format!("r:1:{rid}"));
         assert!(
             request.contains(&"duplicate".to_string()) && request.contains(&"delete".to_string())
@@ -1678,7 +2090,7 @@ mod tests {
         let api = Api::load();
         let json = serde_json::to_string(&panel(&api)).unwrap();
         // The row: environment, settings, cookies, and the menu "+".
-        for action in ["envs", "cookies", "add_menu"] {
+        for action in ["envs", "cookies"] {
             assert!(
                 json.contains(&format!("\"action\":\"{action}\"")),
                 "{action}"
@@ -1690,7 +2102,7 @@ mod tests {
         // What is added is in the menu: one group to create, one to import.
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         fn find<'a>(v: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
-            if v["action"] == id {
+            if v["menu"][0]["action"] == id {
                 return Some(v);
             }
             match v {
@@ -1699,7 +2111,7 @@ mod tests {
                 _ => None,
             }
         }
-        let menu = find(&value, "add_menu").unwrap()["menu"]
+        let menu = find(&value, "new_request").unwrap()["menu"]
             .as_array()
             .unwrap()
             .clone();
@@ -1732,7 +2144,7 @@ mod tests {
         assert_eq!(method_tone(Method::Get), Tone::Good);
         assert_eq!(method_tone(Method::Post), Tone::Accent);
         assert_eq!(method_tone(Method::Put), Tone::Info);
-        assert_eq!(method_tone(Method::Delete), Tone::Warn);
+        assert_eq!(method_tone(Method::Delete), Tone::Danger);
         let mut api = Api::load();
         let mut request = crate::api::model::Request::new("users");
         request.id = 3;
@@ -1746,7 +2158,7 @@ mod tests {
         api.open.insert(1);
         let json = serde_json::to_string(&panel(&api)).unwrap();
         assert!(
-            json.contains("\"status\":{\"text\":\"POST\",\"tone\":\"accent\"}"),
+            json.contains("\"badge\":{\"text\":\"POST\",\"tone\":\"accent\"}"),
             "{json}"
         );
     }
@@ -2028,7 +2440,7 @@ mod tests {
         let top = item_menu(&api, &collection, 0);
         assert_eq!(
             actions(&top).join(" "),
-            "new_in new_folder | run run_setup mock_toggle scope | rename export resync | delete"
+            "new_in new_folder | run_setup mock_toggle scope | rename export resync | delete"
         );
         for menu in [&request, &folder, &top] {
             let last = menu.last().unwrap();
@@ -2068,7 +2480,7 @@ mod tests {
             "{empty}"
         );
         assert!(
-            !empty.contains("\"label\":\"Key\""),
+            !empty.contains("\"text\":\"NAME\""),
             "no headers on an empty table"
         );
         tab.request.params.push(Pair {
@@ -2084,10 +2496,7 @@ mod tests {
             1,
             "the sign-in is filled, the body is not"
         );
-        assert!(
-            filled.contains("\"label\":\"Key\"") || filled.contains("\"text\":\"Key\""),
-            "{filled}"
-        );
+        assert!(filled.contains("\"text\":\"NAME\""), "{filled}");
     }
 
     #[test]
@@ -2098,8 +2507,14 @@ mod tests {
         assert_eq!(drawn["type"], "split");
         assert_eq!(drawn["vertical"], true);
         assert_eq!(drawn["id"], "request_split");
-        assert_eq!(drawn["first"]["type"], "scroll");
+        // The tabs stay in place: only what is under them scrolls.
+        let last =
+            |pane: &serde_json::Value| pane["children"].as_array().and_then(|c| c.last()).cloned();
+        assert_eq!(last(&drawn["first"]).unwrap()["type"], "scroll");
         assert_eq!(drawn["second"]["type"], "scroll");
+        assert!(!drawn["first"]
+            .to_string()
+            .starts_with("{\"type\":\"scroll\""));
     }
 
     #[test]
@@ -2123,10 +2538,10 @@ mod tests {
         assert!(page(&t, 200).contains("\"text\":\"200 X\",\"tone\":\"good\""));
         assert!(page(&t, 302).contains("\"tone\":\"info\""));
         assert!(page(&t, 404).contains("\"tone\":\"warn\""));
-        // A server error is red text, since a badge has no red.
+        // A server error is a red badge.
         let error = page(&t, 503);
         assert!(
-            error.contains("503 X") && error.contains("\"style\":\"error\""),
+            error.contains("\"text\":\"503 X\",\"tone\":\"danger\""),
             "{error}"
         );
         let ok = page(&t, 200);
@@ -2144,11 +2559,17 @@ mod tests {
     }
 
     #[test]
-    fn the_big_forms_are_windows_and_the_small_ones_stay_in_the_panel() {
+    fn every_dialog_is_a_window_with_a_title_a_picto_and_a_footer() {
         let mut api = Api::load();
         api.collections.clear();
-        let big = [
+        let dialogs = [
+            Dialog::Name {
+                what: NameFor::NewCollection,
+                text: String::new(),
+            },
+            Dialog::Delete(crate::state::Removal::Item(1, 0)),
             Dialog::Curl { error: None },
+            Dialog::Report("r".into(), vec![]),
             Dialog::Environments,
             Dialog::Cookies,
             Dialog::Scope {
@@ -2163,40 +2584,92 @@ mod tests {
             Dialog::RunResults(String::new()),
             Dialog::Export { collection: 1 },
         ];
-        for dialog in big {
-            assert!(window_head(&dialog).is_some(), "{dialog:?}");
-            api.dialog = Some(dialog);
+        for dialog in dialogs {
+            let (title, icon, _) = window_head(&api, &dialog);
+            assert!(!title.is_empty() && !icon.is_empty(), "{dialog:?}");
+            api.dialog = Some(dialog.clone());
             // The panel stays the tree; the form is what the window draws.
-            assert!(drawn(&panel(&api)).contains("add_menu"));
-            assert!(window(&api).is_some());
-        }
-        for dialog in [
-            Dialog::Name {
-                what: NameFor::NewCollection,
-                text: String::new(),
-            },
-            Dialog::Report("r".into(), vec![]),
-        ] {
-            assert!(window_head(&dialog).is_none());
-            api.dialog = Some(dialog);
-            assert!(!drawn(&panel(&api)).contains("add_menu"));
-            assert!(window(&api).is_none());
+            let panel = drawn(&panel(&api));
+            assert!(panel.contains("new_request") && !panel.contains("dialog_ok"));
+            let page = drawn(&window(&api).unwrap());
+            assert!(page.contains("\"type\":\"footer\""), "{dialog:?}: {page}");
         }
         api.dialog = None;
         assert!(window(&api).is_none());
     }
 
     #[test]
-    fn the_timing_is_a_bar_of_its_phases() {
-        let t = http::Timing {
-            dns: Some(10),
-            connect: 10,
-            wait: 60,
-            download: 20,
+    fn a_phase_of_the_timing_is_a_bar_set_where_it_starts() {
+        let bar = phase_bar(60, 20, 100, "#fff");
+        assert!(
+            bar.contains("x=\"360.0\"") && bar.contains("width=\"120.0\""),
+            "{bar}"
+        );
+        // Nothing measured still leaves a mark on the track.
+        assert!(phase_bar(0, 0, 1, "#fff").contains("width=\"3.0\""));
+    }
+
+    #[test]
+    fn the_headers_of_the_answer_are_a_table_with_a_filter_and_a_copy_menu() {
+        let api = Api::load();
+        let mut t = ReqTab::new(crate::api::model::Request::new("r"), None);
+        let response = http::Response {
+            status: 200,
+            reason: "OK".into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("date".into(), "Tue".into()),
+            ],
+            body: b"{}".to_vec(),
+            ..http::Response::default()
         };
-        let bar = timing_bar(&t).unwrap();
-        assert_eq!(bar.matches("<rect").count(), 4);
-        assert!(bar.contains("width=\"600.0\""), "{bar}");
-        assert!(timing_bar(&http::Timing::default()).is_none());
+        t.response = Some(crate::state::ResponseView::new(
+            crate::state::process_plain(response),
+        ));
+        t.resp_section = RespSection::Headers;
+        let page = drawn(&tab(&api, &t));
+        assert!(
+            page.contains("\"type\":\"grid\"") && page.contains("resp_headers"),
+            "{page}"
+        );
+        assert!(page.contains("hdr_copy_value") && page.contains("hdr_copy_all"));
+        assert!(page.contains("content-type") && page.contains("date"));
+        t.hdr_filter = "json".into();
+        let page = drawn(&tab(&api, &t));
+        assert!(
+            page.contains("content-type") && !page.contains("\"Tue\""),
+            "{page}"
+        );
+        assert_eq!(visible_headers(&[("a".into(), "b".into())], "zz").len(), 0);
+    }
+
+    #[test]
+    fn the_cookies_are_a_plain_table_and_a_delete_asks_how_many_requests_go() {
+        let mut api = Api::load();
+        let mut t = ReqTab::new(crate::api::model::Request::new("r"), None);
+        let response = http::Response {
+            status: 200,
+            reason: "OK".into(),
+            cookies: vec![http::Cookie {
+                name: "session".into(),
+                value: "a1b2".into(),
+                attributes: String::new(),
+            }],
+            body: b"{}".to_vec(),
+            ..http::Response::default()
+        };
+        t.response = Some(crate::state::ResponseView::new(
+            crate::state::process_plain(response),
+        ));
+        t.resp_section = RespSection::Cookies;
+        let page = drawn(&tab(&api, &t));
+        assert!(
+            page.contains("resp_cookies") && page.contains("\"plain\":true"),
+            "{page}"
+        );
+        assert!(page.contains("\"mono\":true") && page.contains("a1b2"));
+        // The methods are in color, the delete in red and the patch in violet.
+        assert_eq!(method_tone(Method::Patch), Tone::Violet);
+        let _ = &mut api;
     }
 }

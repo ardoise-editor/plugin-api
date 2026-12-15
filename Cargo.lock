@@ -134,8 +134,8 @@ dependencies = [
 
 [[package]]
 name = "ardoise-plugin"
-version = "0.25.0"
-source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.25.0#bb2edbafaa7882bc13219390d8a41d28ce6049f2"
+version = "0.26.0"
+source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.26.0#11bcccd8887bb68685277c856ecbbc5e826faded"
 dependencies = [
  "serde",
  "serde_json",

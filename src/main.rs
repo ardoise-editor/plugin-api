@@ -17,7 +17,10 @@ mod ui;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ardoise_plugin::protocol::{Context, InitializeParams, Settings as EditorSettings, UiEvent};
+use ardoise_plugin::protocol::{
+    CompletionItem, CompletionParams, Completions, Context, InitializeParams,
+    Settings as EditorSettings, UiEvent,
+};
 use ardoise_plugin::ui::{card, checkbox, help, input, row, text, Node, TextStyle};
 use ardoise_plugin::{run, Host, Plugin};
 use serde::{Deserialize, Serialize};
@@ -173,15 +176,15 @@ fn lock(shared: &Arc<Mutex<Api>>) -> MutexGuard<'_, Api> {
 fn draw_panel_of(host: &Host, shared: &Arc<Mutex<Api>>) {
     let (panel, head, content, open) = {
         let api = lock(shared);
-        let head = api.dialog.as_ref().and_then(ui::window_head);
+        let head = api.dialog.as_ref().map(|d| ui::window_head(&api, d));
         (ui::panel(&api), head, ui::window(&api), api.window.clone())
     };
     host.render(PANEL, panel);
     // A big dialog is a window over the editor; it closes with the dialog.
     match (head, content) {
-        (Some((title, icon)), Some(node)) => {
+        (Some((title, icon, subtitle)), Some(node)) => {
             if open.as_deref() != Some(title.as_str()) {
-                let _ = host.open_dialog_with(DIALOG, title.clone(), icon, "");
+                let _ = host.open_dialog_with(DIALOG, title.clone(), icon, subtitle);
                 lock(shared).window = Some(title);
             }
             host.render(DIALOG, node);
@@ -1371,6 +1374,13 @@ impl ApiPlugin {
                 }
             }
             ("scope_sec", key) => {
+                // A strip of tabs sends its id and the id of the tab picked.
+                let key = if key.is_empty() {
+                    text()
+                } else {
+                    key.to_string()
+                };
+                let key = key.as_str();
                 let mut api = self.api();
                 if let Some(Dialog::Scope { section, .. }) = api.dialog.as_mut() {
                     *section = match key {
@@ -1915,6 +1925,75 @@ impl ApiPlugin {
                 }
                 return;
             }
+            "hdr_filter" => {
+                if let Some(tab) = self.api().tabs.get_mut(id) {
+                    tab.hdr_filter = text.clone();
+                    tab.hdr_sel = None;
+                }
+            }
+            "resp_headers" | "resp_cookies" => {
+                // The cells of a table of pairs: picked, or copied with Ctrl+C.
+                let mut api = self.api();
+                let Some(tab) = api.tabs.get_mut(id) else {
+                    return;
+                };
+                match ardoise_plugin::ui::GridEvent::from_event(event) {
+                    Some(ardoise_plugin::ui::GridEvent::Select { anchor, cursor }) => {
+                        tab.hdr_sel = Some(ardoise_plugin::ui::GridSelection { anchor, cursor });
+                    }
+                    Some(ardoise_plugin::ui::GridEvent::Copy) => {
+                        let shown = if head == "resp_cookies" {
+                            tab.response.as_ref().map(|v| {
+                                v.response
+                                    .cookies
+                                    .iter()
+                                    .map(|c| (c.name.clone(), c.value.clone()))
+                                    .collect::<Vec<_>>()
+                            })
+                        } else {
+                            Some(ui::visible_headers(&ui::headers_of(tab), &tab.hdr_filter))
+                        };
+                        if let (Some(shown), Some(sel)) = (shown, tab.hdr_sel) {
+                            let (row, col) = sel.cursor;
+                            if let Some((k, v)) = shown.get(row) {
+                                host.copy(if col == 0 { k.clone() } else { v.clone() });
+                            }
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            "hdr_copy_value" | "hdr_copy_name" | "hdr_copy_pair" | "hdr_copy_all" => {
+                let api = self.api();
+                if let Some(tab) = api.tabs.get(id) {
+                    let all = ui::headers_of(tab);
+                    let shown = ui::visible_headers(&all, &tab.hdr_filter);
+                    let row = event
+                        .value
+                        .as_ref()
+                        .and_then(|v| v.get("row"))
+                        .and_then(|r| r.as_u64())
+                        .map(|r| r as usize);
+                    let pair = row.and_then(|r| shown.get(r));
+                    let copied = match (head, pair) {
+                        ("hdr_copy_value", Some((_, v))) => Some(v.clone()),
+                        ("hdr_copy_name", Some((k, _))) => Some(k.clone()),
+                        ("hdr_copy_pair", Some((k, v))) => Some(format!("{k}: {v}")),
+                        ("hdr_copy_all", _) => Some(
+                            all.iter()
+                                .map(|(k, v)| format!("{k}: {v}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(text) = copied {
+                        host.copy(text);
+                    }
+                }
+                return;
+            }
             "copy_body" => {
                 let api = self.api();
                 if let Some(view) = api.tabs.get(id).and_then(|t| t.response.as_ref()) {
@@ -2337,6 +2416,40 @@ impl ApiPlugin {
     }
 }
 
+/// What may come at `offset` of `text` when it is inside an open `{{`: the
+/// names that begin with what was typed, the `}}` closing them.
+fn variable_completions(text: &str, offset: usize, mut names: Vec<String>) -> Completions {
+    let chars: Vec<char> = text.chars().collect();
+    let at = offset.min(chars.len());
+    let before: String = chars[..at].iter().collect();
+    let after: String = chars[at..].iter().collect();
+    let Some(open) = before.rfind("{{") else {
+        return Completions::default();
+    };
+    let typed = before[open + 2..].trim().to_lowercase();
+    if before[open + 2..].contains(['{', '}']) {
+        return Completions::default();
+    }
+    names.retain(|n| n.to_lowercase().starts_with(&typed));
+    names.sort();
+    let closes = after.starts_with("}}");
+    Completions {
+        items: names
+            .into_iter()
+            .map(|name| CompletionItem {
+                insert: Some(if closes {
+                    name.clone()
+                } else {
+                    format!("{name}}}}}")
+                }),
+                label: name,
+                detail: String::new(),
+            })
+            .collect(),
+        from: Some(before[..open].chars().count() + 2),
+    }
+}
+
 impl Plugin for ApiPlugin {
     fn initialize(&mut self, _: &Host, params: &InitializeParams) {
         rust_i18n::set_locale(&params.settings.locale);
@@ -2392,6 +2505,24 @@ impl Plugin for ApiPlugin {
                 }
             }
         }
+    }
+
+    /// The `{{variables}}` of the request, when the cursor is inside an open
+    /// `{{` of its address or its body.
+    fn completion(&mut self, _: &Host, params: &CompletionParams) -> Result<Completions, String> {
+        let api = self.api();
+        let Some(tab) = api.tabs.get(params.panel.as_str()) else {
+            return Ok(Completions::default());
+        };
+        if !matches!(params.editor.as_str(), "url" | "body") {
+            return Ok(Completions::default());
+        }
+        let names: Vec<String> = api
+            .job_for(&tab.request, tab.origin)
+            .vars
+            .into_keys()
+            .collect();
+        Ok(variable_completions(&params.text, params.offset, names))
     }
 
     fn ui_event(&mut self, host: &Host, event: &UiEvent) {
@@ -2625,5 +2756,36 @@ mod settings_tests {
         assert_eq!(api.pending(), 2);
         api.draft = api.network.clone();
         assert_eq!(api.pending(), 0);
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::variable_completions;
+
+    fn names() -> Vec<String> {
+        ["token", "base", "user"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn the_variables_are_offered_inside_an_open_pair_of_braces_only() {
+        // After `{{`: all of them, sorted, each closing the braces.
+        let all = variable_completions("{{", 2, names());
+        let labels: Vec<_> = all.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["base", "token", "user"]);
+        assert_eq!(all.items[0].insert.as_deref(), Some("base}}"));
+        assert_eq!(all.from, Some(2));
+        // What was typed narrows them, in an address with text before.
+        let some = variable_completions("https://x/{{to", 14, names());
+        assert_eq!(some.items.len(), 1);
+        assert_eq!(some.from, Some(12));
+        // The braces already there are not written twice.
+        let closed = variable_completions("{{ba}}", 4, names());
+        assert_eq!(closed.items[0].insert.as_deref(), Some("base"));
+        // Outside, or once closed: nothing.
+        assert!(variable_completions("plain", 5, names()).items.is_empty());
+        assert!(variable_completions("{{base}} ", 9, names())
+            .items
+            .is_empty());
     }
 }

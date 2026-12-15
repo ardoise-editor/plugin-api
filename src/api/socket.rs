@@ -40,6 +40,8 @@ pub struct Session {
     log: Arc<Mutex<Vec<Line>>>,
     status: Arc<Mutex<Status>>,
     task: tokio::task::AbortHandle,
+    /// What the server answered to the handshake: its status (101) and headers.
+    pub handshake: (u16, String, Vec<(String, String)>),
 }
 
 impl Drop for Session {
@@ -183,10 +185,24 @@ pub async fn connect(
     } else {
         std::time::Duration::from_secs(3600)
     };
-    let (socket, _) = tokio::time::timeout(wait, attempt)
+    let (socket, answer) = tokio::time::timeout(wait, attempt)
         .await
         .map_err(|_| t!("api.err_ws_timeout").to_string())?
         .map_err(|e| e.to_string())?;
+    let handshake = (
+        answer.status().as_u16(),
+        answer.status().canonical_reason().unwrap_or("").to_string(),
+        answer
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).to_string(),
+                )
+            })
+            .collect(),
+    );
     let (mut write, mut read) = socket.split();
     let (outgoing, mut queue) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -246,6 +262,7 @@ pub async fn connect(
         log,
         status,
         task,
+        handshake,
     })
 }
 

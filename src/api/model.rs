@@ -669,6 +669,24 @@ pub struct Collection {
 }
 
 impl Collection {
+    /// A folder or a request of the collection, by its id.
+    pub fn find_item(&self, id: u64) -> Option<&Item> {
+        fn walk(items: &[Item], id: u64) -> Option<&Item> {
+            for item in items {
+                if item.id() == id {
+                    return Some(item);
+                }
+                if let Item::Folder(f) = item {
+                    if let Some(found) = walk(&f.items, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        walk(&self.items, id)
+    }
+
     /// The requests to run, in order, each with the folders it is in
     /// (`Shop / Admin`): all of them, or those of a folder or one request.
     pub fn steps(&self, target: Option<u64>) -> Vec<(String, Request)> {

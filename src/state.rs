@@ -333,6 +333,11 @@ pub struct ReqTab {
     pub response: Option<ResponseView>,
     #[serde(skip)]
     pub resp_section: RespSection,
+    /// What the filter of the headers of the answer holds, and the cell picked.
+    #[serde(skip)]
+    pub hdr_filter: String,
+    #[serde(skip)]
+    pub hdr_sel: Option<ardoise_plugin::ui::GridSelection>,
     #[serde(skip)]
     pub sending: bool,
     /// The number of the sending that counts: an older answer is dropped.
@@ -420,6 +425,8 @@ impl ReqTab {
             save_target: None,
             response: None,
             resp_section: RespSection::Body,
+            hdr_filter: String::new(),
+            hdr_sel: None,
             sending: false,
             token: 0,
             error: None,
