@@ -1,7 +1,7 @@
 {
   "id": "ardoise.api",
   "name": { "en": "API", "fr": "API" },
-  "version": "1.5.2",
+  "version": "1.6.0",
   "api": 1,
   "description": {
     "en": "A light Postman: requests in tabs (OAuth 2.0, GraphQL, SSE, WebSocket), collections with inheritance, environments, tests and scripts, runner with reports, mock server, code generation, Postman, OpenAPI, HAR, Insomnia, Bruno and cURL",
