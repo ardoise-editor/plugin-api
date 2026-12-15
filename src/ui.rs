@@ -99,8 +99,7 @@ fn tree_items(api: &Api, collection: &Collection, items: &[Item], needle: &str) 
         .filter(|i| needle.is_empty() || matches(i, needle))
         .map(|item| match item {
             Item::Request(r) => tree_item(format!("r:{}:{}", collection.id, r.id), r.title())
-                .icon("\u{f0ec}")
-                .detail(r.method.as_str())
+                .status(r.method.as_str(), method_tone(r.method))
                 .menu(item_menu(api, collection, r.id)),
             Item::Folder(f) => tree_item(format!("f:{}:{}", collection.id, f.id), f.name.clone())
                 .icon("\u{f07b}")
@@ -110,6 +109,18 @@ fn tree_items(api: &Api, collection: &Collection, items: &[Item], needle: &str) 
                 .menu(item_menu(api, collection, f.id)),
         })
         .collect()
+}
+
+/// The color of a method: what it reads, what it writes, what it removes.
+fn method_tone(method: Method) -> Tone {
+    match method {
+        Method::Get => Tone::Good,
+        Method::Post => Tone::Accent,
+        Method::Put => Tone::Info,
+        // The SDK has no red: what removes is drawn as what warns.
+        Method::Patch | Method::Delete => Tone::Warn,
+        Method::Head | Method::Options => Tone::Quiet,
+    }
 }
 
 /// The context menu of a row of the tree: a collection (`id` 0), a folder
@@ -164,45 +175,45 @@ pub fn panel(api: &Api) -> Node {
         .active_env
         .and_then(|id| api.environment(id))
         .map_or_else(|| t!("api.no_env").to_string(), |e| e.name.clone());
+    // One row: the environment, its settings, the cookies, and what is added.
+    let add = button("+", "add_menu")
+        .icon("plus")
+        .button_style(ButtonStyle::Primary)
+        .dropdown([
+            MenuItem::new(t!("api.new_request"), "new_request").icon("plus"),
+            MenuItem::new(t!("api.new_folder"), "new_folder_top")
+                .icon("folder-plus")
+                .enabled(!api.collections.is_empty()),
+            MenuItem::new(t!("api.new_collection"), "new_collection").icon("box"),
+            MenuItem::separator(),
+            MenuItem::new(t!("api.import_file"), "import").icon("download"),
+            MenuItem::new(t!("api.import_curl_menu"), "import_curl").icon("terminal"),
+            MenuItem::new(t!("api.import_bruno_menu"), "import_bruno").icon("folder-open"),
+        ]);
     let mut body = vec![
-        // The tools are pictos with their tooltip (the words did not fit in a
-        // narrow sidebar); the new request keeps its words.
-        row([
-            ghost(t!("api.new_request"), "new_request")
-                .icon("plus")
-                .with_label(),
-            fill(),
-            ghost(t!("api.new_collection"), "new_collection").icon("folder-plus"),
-            ghost(t!("api.import"), "import").icon("download"),
-            ghost(t!("api.import_curl"), "import_curl").icon("terminal"),
-            ghost(t!("api.import_bruno"), "import_bruno").icon("folder-open"),
-        ])
-        .spacing(4.0),
         row([
             select("env", env_names, Some(active)),
             ghost(t!("api.environments"), "envs").icon("sliders-horizontal"),
             ghost(t!("api.cookies"), "cookies").icon("cookie"),
+            fill(),
+            add,
         ])
         .spacing(4.0),
-        row([
-            button(t!("api.collections"), "side:collections").button_style(
-                if api.side == Side::Collections {
-                    ButtonStyle::Outline
-                } else {
-                    ButtonStyle::Ghost
-                },
-            ),
-            button(t!("api.history"), "side:history").button_style(if api.side == Side::History {
-                ButtonStyle::Outline
-            } else {
-                ButtonStyle::Ghost
-            }),
-        ])
-        .spacing(4.0),
+        input("filter", &api.filter, t!("api.filter")).icon("search"),
+        tabs(
+            "side",
+            [
+                item("collections", t!("api.collections")),
+                item("history", t!("api.history")),
+            ],
+        )
+        .selected(match api.side {
+            Side::Collections => "collections",
+            Side::History => "history",
+        }),
     ];
     match api.side {
         Side::Collections => {
-            body.push(input("filter", &api.filter, t!("api.filter")));
             if api.collections.is_empty() {
                 body.push(muted(t!("api.empty")));
             }
@@ -227,18 +238,28 @@ pub fn panel(api: &Api) -> Node {
             } else {
                 body.push(ghost(t!("api.history_clear"), "clear_history"));
             }
-            let items = api.history.iter().enumerate().map(|(i, h)| {
-                let how = match (&h.error, h.status) {
-                    (Some(_), _) => "✗".to_string(),
-                    (None, Some(s)) => format!("{s} · {} ms", h.ms),
-                    _ => String::new(),
-                };
-                item(
-                    format!("h:{i}"),
-                    format!("{} {}", h.request.method.as_str(), h.request.title()),
-                )
-                .detail(format!("{} · {how}", h.time))
-            });
+            let needle = api.filter.trim().to_lowercase();
+            let items = api
+                .history
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| {
+                    needle.is_empty()
+                        || h.request.title().to_lowercase().contains(&needle)
+                        || h.request.url.to_lowercase().contains(&needle)
+                })
+                .map(|(i, h)| {
+                    let how = match (&h.error, h.status) {
+                        (Some(_), _) => "✗".to_string(),
+                        (None, Some(s)) => format!("{s} · {} ms", h.ms),
+                        _ => String::new(),
+                    };
+                    item(
+                        format!("h:{i}"),
+                        format!("{} {}", h.request.method.as_str(), h.request.title()),
+                    )
+                    .detail(format!("{} · {how}", h.time))
+                });
             body.push(scroll(list("history", items)));
         }
     }
@@ -1530,20 +1551,104 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_of_the_panel_are_pictos_with_a_tooltip() {
+    fn the_tools_of_the_panel_are_one_row_and_a_menu_of_what_is_added() {
         let api = Api::load();
         let json = serde_json::to_string(&panel(&api)).unwrap();
-        for icon in [
-            "plus",
-            "folder-plus",
-            "download",
-            "terminal",
-            "sliders-horizontal",
-        ] {
+        // The row: environment, settings, cookies, and the menu "+".
+        for action in ["envs", "cookies", "add_menu"] {
+            assert!(
+                json.contains(&format!("\"action\":\"{action}\"")),
+                "{action}"
+            );
+        }
+        for icon in ["sliders-horizontal", "cookie", "plus", "search"] {
             assert!(json.contains(&format!("\"icon\":\"{icon}\"")), "{icon}");
         }
+        // What is added is in the menu: one group to create, one to import.
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        fn find<'a>(v: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+            if v["action"] == id {
+                return Some(v);
+            }
+            match v {
+                serde_json::Value::Object(m) => m.values().find_map(|c| find(c, id)),
+                serde_json::Value::Array(a) => a.iter().find_map(|c| find(c, id)),
+                _ => None,
+            }
+        }
+        let menu = find(&value, "add_menu").unwrap()["menu"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let actions: Vec<&str> = menu
+            .iter()
+            .map(|m| m["action"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                "new_request",
+                "new_folder_top",
+                "new_collection",
+                "",
+                "import",
+                "import_curl",
+                "import_bruno"
+            ]
+        );
+        assert_eq!(menu[3]["separator"], true);
+        // The old rows of buttons are gone: Collections and History are tabs.
+        assert!(!json.contains("side:collections") && json.contains("\"type\":\"tabs\""));
         // No pseudo-picto of characters is left.
         assert!(!json.contains("\"label\":\"▤\"") && !json.contains("\"label\":\"↓\""));
+    }
+
+    #[test]
+    fn a_request_shows_its_method_in_a_color_and_the_search_goes_over_the_history() {
+        use crate::api::model::Method;
+        assert_eq!(method_tone(Method::Get), Tone::Good);
+        assert_eq!(method_tone(Method::Post), Tone::Accent);
+        assert_eq!(method_tone(Method::Put), Tone::Info);
+        assert_eq!(method_tone(Method::Delete), Tone::Warn);
+        let mut api = Api::load();
+        let mut request = crate::api::model::Request::new("users");
+        request.id = 3;
+        request.method = Method::Post;
+        api.collections = vec![Collection {
+            id: 1,
+            name: "Shop".into(),
+            items: vec![Item::Request(request)],
+            ..Collection::default()
+        }];
+        api.open.insert(1);
+        let json = serde_json::to_string(&panel(&api)).unwrap();
+        assert!(
+            json.contains("\"status\":{\"text\":\"POST\",\"tone\":\"accent\"}"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn the_search_also_filters_the_history() {
+        use crate::api::store::HistoryEntry;
+        let mut api = Api::load();
+        api.side = Side::History;
+        let entry = |title: &str, url: &str| {
+            let mut r = crate::api::model::Request::new(title);
+            r.url = url.into();
+            HistoryEntry {
+                request: r,
+                ..HistoryEntry::default()
+            }
+        };
+        api.history = vec![
+            entry("alpha", "https://a.test"),
+            entry("beta", "https://b.test"),
+        ];
+        api.filter = "beta".into();
+        let json = serde_json::to_string(&panel(&api)).unwrap();
+        assert!(json.contains("beta") && !json.contains("alpha"), "{json}");
+        assert!(json.contains("h:1"), "the row keeps its own number");
     }
 
     fn drawn(node: &Node) -> String {

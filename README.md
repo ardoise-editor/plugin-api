@@ -10,6 +10,8 @@ A light Postman in [Ardoise Editor](https://github.com/ardoise-editor/ardoise):
 
 Its settings (Preferences › Plugins) say which certificates to trust, the proxy to go through and whether the cookies are kept between two runs.
 
+The grouped menus, the tabs and the colored method of the side panel need Ardoise 2.20 or later: an older editor ignores those fields (no separators, no tabs, no color).
+
 ## Without the editor
 
 ```sh

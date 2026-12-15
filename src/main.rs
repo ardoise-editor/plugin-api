@@ -1087,8 +1087,32 @@ impl ApiPlugin {
             self.api().picked = Some(row);
         }
         match (head, rest) {
-            ("side", "collections") => self.api().side = Side::Collections,
-            ("side", "history") => self.api().side = Side::History,
+            ("side", _) => {
+                // The tabs send the id of the tab; the older buttons had it in the action.
+                let which = if rest.is_empty() {
+                    text()
+                } else {
+                    rest.to_string()
+                };
+                match which.as_str() {
+                    "collections" => self.api().side = Side::Collections,
+                    "history" => self.api().side = Side::History,
+                    _ => return,
+                }
+            }
+            ("new_folder_top", _) => {
+                // From the menu "+": in the collection or the folder picked, or the first collection.
+                let mut api = self.api();
+                let target = api
+                    .picked
+                    .or_else(|| api.collections.first().map(|c| (c.id, 0)));
+                if let Some((c, id)) = target {
+                    api.dialog = Some(Dialog::Name {
+                        what: NameFor::NewFolder(c, id),
+                        text: String::new(),
+                    });
+                }
+            }
             ("filter", _) => self.api().filter = text(),
             ("new_request", _) => {
                 self.open(host, self.new_request(), None);
