@@ -848,19 +848,17 @@ fn table(name: &str, pairs: &[Pair]) -> Node {
             .spacing(6.0)
         })
         .collect();
+    if !pairs.is_empty() {
+        rows.insert(
+            0,
+            row([muted(t!("api.key")), muted(t!("api.value"))]).spacing(6.0),
+        );
+    }
     rows.push(ghost(
         format!("+ {}", t!("api.add")),
         format!("padd:{name}"),
     ));
     column(rows).spacing(4.0)
-}
-
-fn section_button(label: String, section: ReqSection, current: ReqSection, id: &str) -> Node {
-    button(label, format!("sec:{id}")).button_style(if section == current {
-        ButtonStyle::Outline
-    } else {
-        ButtonStyle::Ghost
-    })
 }
 
 fn request_part(api: &Api, tab: &ReqTab) -> Node {
@@ -1399,8 +1397,13 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
     let mut head = vec![
         input("name", &r.name, t!("api.name_hint")),
         // Nothing to keep or to copy until there is an address.
-        ghost(t!("api.save"), "save").enabled(has_url),
-        ghost(t!("api.copy_curl"), "copy_curl").enabled(has_url),
+        ghost(t!("api.save"), "save")
+            .icon("save")
+            .with_label()
+            .enabled(has_url),
+        ghost(t!("api.copy_curl"), "copy_curl")
+            .icon("terminal")
+            .enabled(has_url),
     ];
     // A request not kept yet goes to a collection to choose.
     if tab.origin.is_none() && !api.collections.is_empty() {
@@ -1436,40 +1439,60 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
             names = missing.join(", ").as_str()
         )));
     }
-    let s = tab.section;
-    rows.push(
-        row([
-            section_button(
-                format!("{} ({})", t!("api.params"), r.params.len()),
-                ReqSection::Params,
-                s,
+    // A count only when there is something to count, a dot when it is filled.
+    let counted = |label: String, n: usize| {
+        if n == 0 {
+            label
+        } else {
+            format!("{label} {n}")
+        }
+    };
+    let dotted = |id: &str, label: String, filled: bool| {
+        let it = item(id, label);
+        if filled {
+            it.detail("●")
+        } else {
+            it
+        }
+    };
+    let sections = tabs(
+        "sec",
+        [
+            item(
                 "params",
+                counted(t!("api.params").to_string(), r.params.len()),
             ),
-            section_button(
-                format!("{} ({})", t!("api.headers"), r.headers.len()),
-                ReqSection::Headers,
-                s,
+            item(
                 "headers",
+                counted(t!("api.headers").to_string(), r.headers.len()),
             ),
-            section_button(t!("api.body").to_string(), ReqSection::Body, s, "body"),
-            section_button(t!("api.auth").to_string(), ReqSection::Auth, s, "auth"),
-            section_button(
-                t!("api.settings").to_string(),
-                ReqSection::Settings,
-                s,
-                "settings",
+            dotted(
+                "body",
+                t!("api.body").to_string(),
+                r.body.kind != BodyKind::None,
             ),
-            section_button(t!("api.tests").to_string(), ReqSection::Tests, s, "tests"),
-            section_button(
-                t!("api.script").to_string(),
-                ReqSection::Scripts,
-                s,
-                "scripts",
+            dotted(
+                "auth",
+                t!("api.auth").to_string(),
+                r.auth.kind != AuthKind::None,
             ),
-            section_button(t!("api.code").to_string(), ReqSection::Code, s, "code"),
-        ])
-        .spacing(4.0),
-    );
+            item("settings", t!("api.settings").to_string()),
+            item("tests", t!("api.tests").to_string()),
+            item("scripts", t!("api.script").to_string()),
+            item("code", t!("api.code").to_string()),
+        ],
+    )
+    .selected(match tab.section {
+        ReqSection::Params => "params",
+        ReqSection::Headers => "headers",
+        ReqSection::Body => "body",
+        ReqSection::Auth => "auth",
+        ReqSection::Settings => "settings",
+        ReqSection::Tests => "tests",
+        ReqSection::Scripts => "scripts",
+        ReqSection::Code => "code",
+    });
+    rows.push(sections);
     rows.push(request_part(api, tab));
     rows.push(separator());
     rows.push(response_part(tab));
@@ -1958,5 +1981,45 @@ mod tests {
                 && !actions(&top).contains(&"run_setup".to_string())
         );
         assert!(grouped(vec![vec![], vec![], vec![]]).is_empty());
+    }
+
+    #[test]
+    fn the_request_tab_has_the_address_row_tabs_with_counts_and_table_headers() {
+        use crate::api::model::{AuthKind, Pair};
+        let api = Api::load();
+        let mut tab = ReqTab::new(crate::api::model::Request::default(), None);
+        tab.request.url = "https://a.test".into();
+        let json = |tab: &ReqTab| serde_json::to_string(&super::tab(&api, tab)).unwrap();
+        let empty = json(&tab);
+        // Save keeps its label beside its picto; the copy is a picto alone.
+        assert!(empty.contains("\"icon\":\"save\""), "{empty}");
+        assert!(empty.contains("\"icon\":\"terminal\""));
+        assert!(empty.contains("\"type\":\"tabs\"") && empty.contains("\"id\":\"sec\""));
+        // Nothing to count, nothing filled: no "(0)", no count, no dot.
+        assert!(
+            !empty.contains("(0)") && !empty.contains("Params 0") && !empty.contains("●"),
+            "{empty}"
+        );
+        assert!(
+            !empty.contains("\"label\":\"Key\""),
+            "no headers on an empty table"
+        );
+        tab.request.params.push(Pair {
+            key: "a".into(),
+            value: "1".into(),
+            enabled: true,
+        });
+        tab.request.auth.kind = AuthKind::Bearer;
+        let filled = json(&tab);
+        assert!(filled.contains(" 1\""), "{filled}");
+        assert_eq!(
+            filled.matches("●").count(),
+            1,
+            "the sign-in is filled, the body is not"
+        );
+        assert!(
+            filled.contains("\"label\":\"Key\"") || filled.contains("\"text\":\"Key\""),
+            "{filled}"
+        );
     }
 }

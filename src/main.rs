@@ -2006,6 +2006,8 @@ impl ApiPlugin {
                         }
                     }
                     "sec" => {
+                        // A strip of tabs sends its id and the id of the tab picked.
+                        let a = if a.is_empty() { text.as_str() } else { a };
                         tab.section = match a {
                             "headers" => ReqSection::Headers,
                             "body" => ReqSection::Body,
