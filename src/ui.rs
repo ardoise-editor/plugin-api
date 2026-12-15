@@ -123,46 +123,79 @@ fn method_tone(method: Method) -> Tone {
     }
 }
 
+/// The groups of a menu put end to end, a line between two groups that
+/// have something in them (none at the start, none at the end).
+pub fn grouped(groups: Vec<Vec<MenuItem>>) -> Vec<MenuItem> {
+    let mut out = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(MenuItem::separator());
+        }
+        out.extend(group);
+    }
+    out
+}
+
 /// The context menu of a row of the tree: a collection (`id` 0), a folder
-/// or a request of `collection`.
+/// or a request of `collection`. What it does most is first, what removes is
+/// last and in red.
 fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
-    let request = id != 0 && collection.request(id).is_some();
-    let mut items = Vec::new();
-    if !request {
-        items.push(MenuItem::new(t!("api.new_request"), "new_in"));
-        items.push(MenuItem::new(t!("api.new_folder"), "new_folder"));
-        items.push(MenuItem::new(t!("api.scope_title"), "scope"));
+    let is_request = id != 0 && collection.request(id).is_some();
+    if is_request {
+        let mut run = Vec::new();
         if api.running.is_none() {
-            items.push(MenuItem::new(t!("api.run_folder"), "run_setup"));
+            run.push(MenuItem::new(t!("api.run_request"), "run_request").icon("play"));
         }
+        run.push(MenuItem::new(t!("api.open"), "open_picked").icon("table-2"));
+        return grouped(vec![
+            run,
+            vec![
+                MenuItem::new(t!("api.rename"), "rename").icon("pencil"),
+                MenuItem::new(t!("api.duplicate"), "duplicate").icon("copy"),
+                MenuItem::new(t!("api.copy_curl"), "copy_curl_of").icon("terminal"),
+            ],
+            vec![MenuItem::new(t!("api.delete"), "delete")
+                .icon("trash-2")
+                .danger()],
+        ]);
     }
-    items.push(MenuItem::new(t!("api.rename"), "rename"));
-    if request {
-        items.push(MenuItem::new(t!("api.open"), "open_picked"));
-        items.push(MenuItem::new(t!("api.duplicate"), "duplicate"));
-        items.push(MenuItem::new(t!("api.copy_curl"), "copy_curl_of"));
-        if api.running.is_none() {
-            items.push(MenuItem::new(t!("api.run_request"), "run_request"));
-        }
-    }
+    let mut run = Vec::new();
     if id == 0 {
         if api.running.is_some() {
-            items.push(MenuItem::new(t!("api.run_stop"), "cancel_run"));
+            run.push(MenuItem::new(t!("api.run_stop"), "cancel_run").icon("square"));
         } else {
-            items.push(MenuItem::new(t!("api.run_collection"), "run"));
+            run.push(MenuItem::new(t!("api.run_collection"), "run").icon("play"));
         }
-        if api.mocks.contains_key(&collection.id) {
-            items.push(MenuItem::new(t!("api.mock_stop"), "mock_toggle"));
-        } else {
-            items.push(MenuItem::new(t!("api.mock_start"), "mock_toggle"));
-        }
-        if !collection.source.is_empty() {
-            items.push(MenuItem::new(t!("api.resync"), "resync"));
-        }
-        items.push(MenuItem::new(t!("api.export"), "export"));
     }
-    items.push(MenuItem::new(t!("api.delete"), "delete"));
-    items
+    if api.running.is_none() {
+        run.push(MenuItem::new(t!("api.run_folder"), "run_setup").icon("list-ordered"));
+    }
+    if id == 0 {
+        run.push(if api.mocks.contains_key(&collection.id) {
+            MenuItem::new(t!("api.mock_stop"), "mock_toggle").icon("layers")
+        } else {
+            MenuItem::new(t!("api.mock_start"), "mock_toggle").icon("layers")
+        });
+    }
+    run.push(MenuItem::new(t!("api.scope_title"), "scope").icon("sliders-horizontal"));
+    let mut keep = vec![MenuItem::new(t!("api.rename"), "rename").icon("pencil")];
+    if id == 0 {
+        keep.push(MenuItem::new(t!("api.export"), "export").icon("upload"));
+        if !collection.source.is_empty() {
+            keep.push(MenuItem::new(t!("api.resync"), "resync").icon("refresh-cw"));
+        }
+    }
+    grouped(vec![
+        vec![
+            MenuItem::new(t!("api.new_request"), "new_in").icon("plus"),
+            MenuItem::new(t!("api.new_folder"), "new_folder").icon("folder-plus"),
+        ],
+        run,
+        keep,
+        vec![MenuItem::new(t!("api.delete"), "delete")
+            .icon("trash-2")
+            .danger()],
+    ])
 }
 
 pub fn panel(api: &Api) -> Node {
@@ -184,7 +217,7 @@ pub fn panel(api: &Api) -> Node {
             MenuItem::new(t!("api.new_folder"), "new_folder_top")
                 .icon("folder-plus")
                 .enabled(!api.collections.is_empty()),
-            MenuItem::new(t!("api.new_collection"), "new_collection").icon("box"),
+            MenuItem::new(t!("api.new_collection"), "new_collection").icon("package"),
             MenuItem::separator(),
             MenuItem::new(t!("api.import_file"), "import").icon("download"),
             MenuItem::new(t!("api.import_curl_menu"), "import_curl").icon("terminal"),
@@ -194,7 +227,7 @@ pub fn panel(api: &Api) -> Node {
         row([
             select("env", env_names, Some(active)),
             ghost(t!("api.environments"), "envs").icon("sliders-horizontal"),
-            ghost(t!("api.cookies"), "cookies").icon("cookie"),
+            ghost(t!("api.cookies"), "cookies"),
             fill(),
             add,
         ])
@@ -1561,7 +1594,7 @@ mod tests {
                 "{action}"
             );
         }
-        for icon in ["sliders-horizontal", "cookie", "plus", "search"] {
+        for icon in ["sliders-horizontal", "plus", "search"] {
             assert!(json.contains(&format!("\"icon\":\"{icon}\"")), "{icon}");
         }
         // What is added is in the menu: one group to create, one to import.
@@ -1858,5 +1891,72 @@ mod tests {
             );
         }
         assert!(json.contains("run_request"));
+    }
+
+    #[test]
+    fn the_menus_are_in_groups_with_what_removes_last_and_in_red() {
+        use crate::api::model::Folder;
+        let mut api = Api::load();
+        let mut request = crate::api::model::Request::new("users");
+        request.id = 3;
+        let collection = Collection {
+            id: 1,
+            name: "Shop".into(),
+            source: "spec.json".into(),
+            items: vec![
+                Item::Folder(Folder {
+                    id: 2,
+                    name: "Admin".into(),
+                    ..Folder::default()
+                }),
+                Item::Request(request),
+            ],
+            ..Collection::default()
+        };
+        api.collections = vec![collection.clone()];
+        let actions = |menu: &[MenuItem]| -> Vec<String> {
+            menu.iter()
+                .map(|m| {
+                    if m.separator {
+                        "|".into()
+                    } else {
+                        m.action.clone()
+                    }
+                })
+                .collect()
+        };
+        let request = item_menu(&api, &collection, 3);
+        assert_eq!(
+            actions(&request).join(" "),
+            "run_request open_picked | rename duplicate copy_curl_of | delete"
+        );
+        let folder = item_menu(&api, &collection, 2);
+        assert_eq!(
+            actions(&folder).join(" "),
+            "new_in new_folder | run_setup scope | rename | delete"
+        );
+        let top = item_menu(&api, &collection, 0);
+        assert_eq!(
+            actions(&top).join(" "),
+            "new_in new_folder | run run_setup mock_toggle scope | rename export resync | delete"
+        );
+        for menu in [&request, &folder, &top] {
+            let last = menu.last().unwrap();
+            assert!(
+                last.danger && last.action == "delete" && last.icon.as_deref() == Some("trash-2")
+            );
+            assert!(!menu[0].separator && !last.separator);
+            assert!(menu.windows(2).all(|w| !(w[0].separator && w[1].separator)));
+            // Only the last one is in red.
+            assert_eq!(menu.iter().filter(|m| m.danger).count(), 1);
+        }
+        // While a run goes on, what starts another is not offered.
+        api.running = Some("Shop".into());
+        let top = item_menu(&api, &collection, 0);
+        assert!(
+            actions(&top).contains(&"cancel_run".to_string())
+                && !actions(&top).contains(&"run_setup".to_string())
+        );
+        assert!(grouped(vec![vec![], vec![], vec![]]).is_empty());
     }
 }
