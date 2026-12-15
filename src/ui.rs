@@ -1116,6 +1116,34 @@ fn diff_node(patch: String) -> Node {
     diff("resp_diff", patch)
 }
 
+/// The phases of a request as one bar, each its width: DNS, connection, wait,
+/// download. Nothing when no time was measured.
+fn timing_bar(t: &http::Timing) -> Option<String> {
+    let phases = [
+        (t.dns.unwrap_or(0), "#8b7bd8"),
+        (t.connect, "#4aa3df"),
+        (t.wait, "#e8a24a"),
+        (t.download, "#5cc38a"),
+    ];
+    let total: u64 = phases.iter().map(|(ms, _)| *ms).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut x = 0.0;
+    let mut out = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 18\" preserveAspectRatio=\"none\">");
+    for (ms, color) in phases {
+        let width = 1000.0 * ms as f64 / total as f64;
+        if width > 0.0 {
+            out.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"0\" width=\"{width:.1}\" height=\"18\" rx=\"3\" fill=\"{color}\"/>"
+            ));
+        }
+        x += width;
+    }
+    out.push_str("</svg>");
+    Some(out)
+}
+
 fn response_part(tab: &ReqTab) -> Node {
     if let Some(socket) = socket_part(tab) {
         return socket;
@@ -1284,6 +1312,9 @@ fn response_part(tab: &ReqTab) -> Node {
         }
         RespSection::Timing => {
             let t = r.timing;
+            if let Some(bar) = timing_bar(&t) {
+                rows.push(image(bar).height(18.0));
+            }
             let mut line = |label: String, ms: String| {
                 rows.push(
                     row([
@@ -2153,5 +2184,19 @@ mod tests {
         }
         api.dialog = None;
         assert!(window(&api).is_none());
+    }
+
+    #[test]
+    fn the_timing_is_a_bar_of_its_phases() {
+        let t = http::Timing {
+            dns: Some(10),
+            connect: 10,
+            wait: 60,
+            download: 20,
+        };
+        let bar = timing_bar(&t).unwrap();
+        assert_eq!(bar.matches("<rect").count(), 4);
+        assert!(bar.contains("width=\"600.0\""), "{bar}");
+        assert!(timing_bar(&http::Timing::default()).is_none());
     }
 }
