@@ -1131,20 +1131,23 @@ fn response_part(tab: &ReqTab) -> Node {
         return column(rows).spacing(6.0);
     };
     let r = &view.response;
-    let status_style = match http::class_of(r.status) {
-        Class::Success => TextStyle::Bold,
-        Class::Redirect | Class::Info => TextStyle::Normal,
-        _ => TextStyle::Error,
+    let label = format!("{} {}", r.status, r.reason);
+    let pill = match http::class_of(r.status) {
+        Class::Success => badge(label, Tone::Good),
+        Class::Redirect | Class::Info => badge(label, Tone::Info),
+        Class::ClientError => badge(label, Tone::Warn),
+        // The SDK has no red tone for a badge: the text carries it.
+        _ => text(label).style(TextStyle::Error),
     };
     rows.push(
         row([
-            text(format!("{} {}", r.status, r.reason)).style(status_style),
-            muted(format!(
-                "{} ms · {} · {}",
-                r.ms,
-                size(r.body.len()),
-                r.version
-            )),
+            pill,
+            muted(format!("{} ms", r.ms)),
+            muted(size(r.body.len())),
+            muted(r.version.to_string()),
+            fill(),
+            ghost(t!("api.copy"), "copy_body").icon("copy"),
+            ghost(t!("api.save_body"), "save_body").icon("save"),
         ])
         .spacing(10.0),
     );
@@ -1154,45 +1157,50 @@ fn response_part(tab: &ReqTab) -> Node {
     } else {
         format!("{} {passed}/{}", t!("api.tests"), view.outcomes.len())
     };
-    let section = |label: String, s: RespSection, id: &str| {
-        button(label, format!("rsec:{id}")).button_style(if tab.resp_section == s {
-            ButtonStyle::Outline
+    // A count only when there is something to count.
+    let counted = |label: String, n: usize| {
+        if n == 0 {
+            label
         } else {
-            ButtonStyle::Ghost
-        })
+            format!("{label} {n}")
+        }
     };
     rows.push(
-        row([
-            section(t!("api.body").to_string(), RespSection::Body, "body"),
-            section(
-                format!("{} ({})", t!("api.headers"), r.headers.len()),
-                RespSection::Headers,
-                "headers",
-            ),
-            section(
-                format!("{} ({})", t!("api.cookies"), r.cookies.len()),
-                RespSection::Cookies,
-                "cookies",
-            ),
-            section(tests_label, RespSection::Tests, "tests"),
-            section(t!("api.timing").to_string(), RespSection::Timing, "timing"),
-            section(
-                if view.logs.is_empty() {
-                    t!("api.console").to_string()
-                } else {
-                    format!("{} ({})", t!("api.console"), view.logs.len())
-                },
-                RespSection::Console,
-                "console",
-            ),
-            section(t!("api.diff").to_string(), RespSection::Diff, "diff"),
-            section(
-                format!("{} ({})", t!("api.examples"), tab.request.examples.len()),
-                RespSection::Examples,
-                "examples",
-            ),
-        ])
-        .spacing(4.0),
+        tabs(
+            "rsec",
+            [
+                item("body", t!("api.body").to_string()),
+                item(
+                    "headers",
+                    counted(t!("api.headers").to_string(), r.headers.len()),
+                ),
+                item(
+                    "cookies",
+                    counted(t!("api.cookies").to_string(), r.cookies.len()),
+                ),
+                item("tests", tests_label),
+                item("timing", t!("api.timing").to_string()),
+                item(
+                    "console",
+                    counted(t!("api.console").to_string(), view.logs.len()),
+                ),
+                item("diff", t!("api.diff").to_string()),
+                item(
+                    "examples",
+                    counted(t!("api.examples").to_string(), tab.request.examples.len()),
+                ),
+            ],
+        )
+        .selected(match tab.resp_section {
+            RespSection::Body => "body",
+            RespSection::Headers => "headers",
+            RespSection::Cookies => "cookies",
+            RespSection::Tests => "tests",
+            RespSection::Timing => "timing",
+            RespSection::Console => "console",
+            RespSection::Diff => "diff",
+            RespSection::Examples => "examples",
+        }),
     );
     match tab.resp_section {
         RespSection::Body => {
@@ -1207,8 +1215,6 @@ fn response_part(tab: &ReqTab) -> Node {
             if !view.search.is_empty() {
                 tools.push(muted(t!("api.matches", n = view.matches())));
             }
-            tools.push(ghost(t!("api.copy"), "copy_body"));
-            tools.push(ghost(t!("api.save_body"), "save_body"));
             rows.push(row(tools).spacing(6.0));
             if r.truncated {
                 rows.push(muted(t!("api.truncated", size = size(http::MAX_BODY))));
@@ -2039,5 +2045,46 @@ mod tests {
         assert_eq!(drawn["id"], "request_split");
         assert_eq!(drawn["first"]["type"], "scroll");
         assert_eq!(drawn["second"]["type"], "scroll");
+    }
+
+    #[test]
+    fn the_answer_has_a_colored_status_and_tabs_with_counts() {
+        let api = Api::load();
+        let t = ReqTab::new(crate::api::model::Request::new("r"), None);
+        let page = |t: &ReqTab, status: u16| {
+            let mut t = ReqTab::new(t.request.clone(), None);
+            let response = http::Response {
+                status,
+                reason: "X".into(),
+                headers: vec![("a".into(), "b".into())],
+                body: b"{}".to_vec(),
+                ..http::Response::default()
+            };
+            t.response = Some(crate::state::ResponseView::new(
+                crate::state::process_plain(response),
+            ));
+            drawn(&tab(&api, &t))
+        };
+        assert!(page(&t, 200).contains("\"text\":\"200 X\",\"tone\":\"good\""));
+        assert!(page(&t, 302).contains("\"tone\":\"info\""));
+        assert!(page(&t, 404).contains("\"tone\":\"warn\""));
+        // A server error is red text, since a badge has no red.
+        let error = page(&t, 503);
+        assert!(
+            error.contains("503 X") && error.contains("\"style\":\"error\""),
+            "{error}"
+        );
+        let ok = page(&t, 200);
+        // Copy and save are pictos; the tabs count the headers, not the empty.
+        assert!(
+            ok.contains("\"icon\":\"copy\"")
+                && ok.contains("copy_body")
+                && ok.contains("save_body")
+        );
+        assert!(
+            ok.contains("\"id\":\"rsec\"") && ok.contains("Headers 1"),
+            "{ok}"
+        );
+        assert!(!ok.contains("Cookies 0") && !ok.contains("(0)"));
     }
 }

@@ -2157,6 +2157,7 @@ impl ApiPlugin {
                         }
                     }
                     "rsec" => {
+                        let a = if a.is_empty() { text.as_str() } else { a };
                         tab.resp_section = match a {
                             "headers" => RespSection::Headers,
                             "cookies" => RespSection::Cookies,
