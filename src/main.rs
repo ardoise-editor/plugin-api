@@ -899,6 +899,10 @@ impl ApiPlugin {
                         vars: imported.variables,
                     };
                     lines.push(t!("api.imported_vars", name = name.as_str()).to_string());
+                    // With none on, the variables of the file would stay empty.
+                    if api.active_env.is_none() {
+                        api.active_env = Some(env.id);
+                    }
                     api.environments.push(env);
                     api.save_environments();
                 }
