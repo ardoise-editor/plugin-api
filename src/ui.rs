@@ -1494,9 +1494,15 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
     });
     rows.push(sections);
     rows.push(request_part(api, tab));
-    rows.push(separator());
-    rows.push(response_part(tab));
-    scroll(column(rows).spacing(8.0))
+    // The request above, the answer below: each scrolls alone and the handle
+    // between them moves. (The plugin does not know the width of the panel, so
+    // no side by side.)
+    split_vertical(
+        scroll(column(rows).spacing(8.0)),
+        scroll(response_part(tab)),
+        0.5,
+    )
+    .resizable("request_split")
 }
 
 #[cfg(test)]
@@ -2021,5 +2027,17 @@ mod tests {
             filled.contains("\"label\":\"Key\"") || filled.contains("\"text\":\"Key\""),
             "{filled}"
         );
+    }
+
+    #[test]
+    fn the_request_and_the_answer_are_two_panes_that_scroll_alone() {
+        let api = Api::load();
+        let tab = ReqTab::new(crate::api::model::Request::default(), None);
+        let drawn = serde_json::to_value(super::tab(&api, &tab)).unwrap();
+        assert_eq!(drawn["type"], "split");
+        assert_eq!(drawn["vertical"], true);
+        assert_eq!(drawn["id"], "request_split");
+        assert_eq!(drawn["first"]["type"], "scroll");
+        assert_eq!(drawn["second"]["type"], "scroll");
     }
 }
