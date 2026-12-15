@@ -9,6 +9,7 @@ extern crate rust_i18n;
 i18n!("locales", fallback = "en");
 
 mod api;
+mod cli;
 mod fsutil;
 mod secrets;
 mod state;
@@ -26,7 +27,7 @@ use api::model::{
     Request, Variable,
 };
 use api::store::HistoryEntry;
-use api::{checks, curl, http, openapi, postman, store};
+use api::{codegen, curl, http, openapi, pipeline, postman, runner, socket, store};
 use state::{Api, Dialog, NameFor, Removal, ReqSection, RespSection, ResponseView, Side};
 
 const PANEL: &str = "api";
@@ -49,6 +50,9 @@ struct NetworkSettings {
     verify_tls: bool,
     #[serde(default)]
     headers: String,
+    /// The cookies are kept between two runs (in the data folder).
+    #[serde(default)]
+    persist_cookies: bool,
 }
 
 fn thirty() -> u64 {
@@ -69,6 +73,7 @@ impl Default for NetworkSettings {
             follow_redirects: true,
             verify_tls: true,
             headers: String::new(),
+            persist_cookies: false,
         }
     }
 }
@@ -94,6 +99,53 @@ struct KeptTabs {
     tabs: std::collections::BTreeMap<String, state::ReqTab>,
     #[serde(default)]
     counter: u64,
+}
+
+/// Sets a field of a sign-in from the id of its input (`token`, `user`, …).
+/// `true` when what was set changes what is drawn (a choice, not typing).
+fn set_auth_field(a: &mut model::Auth, field: &str, text: String, checked: bool) -> bool {
+    match field {
+        "kind" => {
+            if let Some((k, _)) = ui::auth_kinds().into_iter().find(|(_, l)| *l == text) {
+                a.kind = k;
+            }
+            return true;
+        }
+        "flow" => {
+            if let Some((f, _)) = ui::flows().into_iter().find(|(_, l)| *l == text) {
+                a.oauth_flow = f;
+            }
+            return true;
+        }
+        "jwt_alg" => {
+            a.jwt_alg = text;
+            return true;
+        }
+        "key_in_header" => {
+            a.key_in_header = checked;
+            return true;
+        }
+        "token" => a.token = text,
+        "user" => a.username = text,
+        "pass" => a.password = text,
+        "key_name" => a.key_name = text,
+        "key_value" => a.key_value = text,
+        "token_url" => a.token_url = text,
+        "auth_url" => a.auth_url = text,
+        "redirect" => a.redirect_uri = text,
+        "client_id" => a.client_id = text,
+        "client_secret" => a.client_secret = text,
+        "scope" => a.scope = text,
+        "access_key" => a.access_key = text,
+        "secret_key" => a.secret_key = text,
+        "session_token" => a.session_token = text,
+        "region" => a.region = text,
+        "service" => a.service = text,
+        "jwt_secret" => a.jwt_secret = text,
+        "jwt_payload" => a.jwt_payload = text,
+        _ => {}
+    }
+    false
 }
 
 struct ApiPlugin {
@@ -163,15 +215,12 @@ impl ApiPlugin {
         let api = self.api();
         let bare = |request: &Request| {
             let mut request = request.clone();
-            for value in [
-                &mut request.auth.token,
-                &mut request.auth.password,
-                &mut request.auth.key_value,
-            ] {
+            for (_, value) in request.auth.secrets_mut() {
                 if !value.contains("{{") {
                     value.clear();
                 }
             }
+            // The answers kept with it are not a secret of the tab's.
             request
         };
         let mut kept = KeptTabs {
@@ -245,6 +294,7 @@ impl ApiPlugin {
                                 id: c,
                                 name: t!("api.default_collection").to_string(),
                                 items: Vec::new(),
+                                ..Collection::default()
                             });
                             c
                         }
@@ -272,185 +322,495 @@ impl ApiPlugin {
         self.keep_tabs();
     }
 
-    /// Sends the request of a tab; its answer comes back on its own.
+    /// Sends the request of a tab; its answer comes back on its own. An
+    /// address in `ws://` opens a connection instead.
     fn send(&self, host: &Host, id: &str) {
-        let (resolved, checks, extracts, vars, token) = {
+        // An address in `ws://` (once the variables are in) is a connection.
+        let is_socket = {
+            let api = self.api();
+            api.tabs.get(id).is_some_and(|t| {
+                let job = api.job_for(&t.request, t.origin);
+                socket::is_socket(&job.request.resolve(&job.vars).url)
+            })
+        };
+        if is_socket {
+            return self.connect_socket(host, id);
+        }
+        let (job, token) = {
             let mut api = self.api();
-            let vars = api.variables();
-            let Some(tab) = api.tabs.get_mut(id) else {
+            let Some(tab) = api.tabs.get(id) else {
                 return;
             };
             if tab.sending {
                 return;
             }
+            let (request, origin) = (tab.request.clone(), tab.origin);
+            let job = api.job_for(&request, origin);
+            let Some(tab) = api.tabs.get_mut(id) else {
+                return;
+            };
             tab.token += 1;
             tab.sending = true;
             tab.error = None;
             tab.notice = None;
-            (
-                tab.request.resolve(&vars),
-                tab.request.checks.clone(),
-                tab.request.extracts.clone(),
-                vars,
-                tab.token,
-            )
+            tab.stream = None;
+            (job, tab.token)
+        };
+        self.draw_tab(host, id);
+        let (shared, host, id) = (self.shared.clone(), host.clone(), id.to_string());
+        // What a stream tells is drawn at most a few times a second.
+        let live: http::OnLive = {
+            let (shared, host, id) = (shared.clone(), host.clone(), id.clone());
+            std::sync::Arc::new(move |event| {
+                let mut api = lock(&shared);
+                let Some(tab) = api.tabs.get_mut(&id) else {
+                    return;
+                };
+                if tab.token != token || !tab.sending {
+                    return;
+                }
+                let stream = tab.stream.get_or_insert_with(Default::default);
+                match event {
+                    http::Live::Head {
+                        status,
+                        reason,
+                        headers,
+                    } => {
+                        stream.status = status;
+                        stream.reason = reason;
+                        stream.headers = headers;
+                    }
+                    http::Live::Chunk(bytes) => stream.body.extend(bytes),
+                }
+                let now = std::time::Instant::now();
+                let due = stream
+                    .drawn
+                    .is_none_or(|t| now.duration_since(t) > std::time::Duration::from_millis(150));
+                if due {
+                    stream.drawn = Some(now);
+                    if let Some(tab) = api.tabs.get(&id) {
+                        host.render(&id, ui::tab(&api, tab));
+                    }
+                }
+            })
+        };
+        let task = self.runtime.spawn({
+            let (shared, host, id) = (shared.clone(), host.clone(), id.clone());
+            async move {
+                let result = match pipeline::send(job, Some(live)).await {
+                    Ok((response, sent)) => {
+                        tokio::task::spawn_blocking(move || state::process(response, &sent))
+                            .await
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e),
+                };
+                let mut api = lock(&shared);
+                let Some(tab) = api.tabs.get_mut(&id) else {
+                    return;
+                };
+                if tab.token != token || !tab.sending {
+                    return;
+                }
+                tab.sending = false;
+                tab.abort = None;
+                tab.stream = None;
+                let request = tab.request.clone();
+                let mut kept = Vec::new();
+                let entry = match result {
+                    Ok(mut done) => {
+                        let entry = HistoryEntry {
+                            time: state::now(),
+                            request,
+                            status: Some(done.response.status),
+                            ms: done.response.ms,
+                            error: None,
+                        };
+                        kept = std::mem::take(&mut done.kept);
+                        // The answer before this one, to compare with.
+                        tab.previous = tab.response.as_ref().map(|r| state::Snapshot {
+                            status: r.response.status,
+                            body: r.text(),
+                        });
+                        tab.response = Some(ResponseView::new(done));
+                        tab.resp_section = RespSection::Body;
+                        entry
+                    }
+                    Err(error) => {
+                        tab.response = None;
+                        tab.error = Some(error.clone());
+                        HistoryEntry {
+                            time: state::now(),
+                            request,
+                            status: None,
+                            ms: 0,
+                            error: Some(error),
+                        }
+                    }
+                };
+                // The values asked for go to the environment that is on.
+                let (mut notes, mut names) = (Vec::new(), Vec::new());
+                for (name, found) in kept {
+                    match found {
+                        Ok(value) => {
+                            if api.set_variable(&name, &value) {
+                                names.push(name);
+                            } else {
+                                notes.push(
+                                    t!("api.value_not_kept", name = name.as_str()).to_string(),
+                                );
+                            }
+                        }
+                        Err(e) => notes.push(format!("{name}: {e}")),
+                    }
+                }
+                if !names.is_empty() {
+                    api.save_environments();
+                    notes.insert(
+                        0,
+                        t!("api.kept", names = names.join(", ").as_str()).to_string(),
+                    );
+                }
+                if !notes.is_empty() {
+                    if let Some(tab) = api.tabs.get_mut(&id) {
+                        tab.notice = Some(notes.join(" · "));
+                    }
+                }
+                api.remember(entry);
+                if let Some(tab) = api.tabs.get(&id) {
+                    host.render(&id, ui::tab(&api, tab));
+                }
+                host.render(PANEL, ui::panel(&api));
+            }
+        });
+        if let Some(tab) = self.api().tabs.get_mut(&id) {
+            tab.abort = Some(task.abort_handle());
+        }
+    }
+
+    /// Stops the sending of a tab (a stream, a slow answer).
+    fn cancel(&self, host: &Host, id: &str) {
+        {
+            let mut api = self.api();
+            let Some(tab) = api.tabs.get_mut(id) else {
+                return;
+            };
+            if !tab.sending {
+                return;
+            }
+            if let Some(handle) = tab.abort.take() {
+                handle.abort();
+            }
+            tab.token += 1;
+            tab.sending = false;
+            // A stream stopped keeps what it said, as the answer.
+            if let Some(stream) = tab.stream.take() {
+                let response = stream.response();
+                tab.previous = tab.response.as_ref().map(|r| state::Snapshot {
+                    status: r.response.status,
+                    body: r.text(),
+                });
+                tab.response = Some(ResponseView::new(state::process_plain(response)));
+                tab.resp_section = RespSection::Body;
+            }
+        }
+        self.draw_tab(host, id);
+    }
+
+    /// Opens a WebSocket connection for the tab.
+    fn connect_socket(&self, host: &Host, id: &str) {
+        let (job, token) = {
+            let mut api = self.api();
+            let Some(tab) = api.tabs.get(id) else {
+                return;
+            };
+            if tab.sending
+                || tab
+                    .socket
+                    .as_ref()
+                    .is_some_and(|s| s.status() == socket::Status::Open)
+            {
+                return;
+            }
+            let (request, origin) = (tab.request.clone(), tab.origin);
+            let job = api.job_for(&request, origin);
+            let Some(tab) = api.tabs.get_mut(id) else {
+                return;
+            };
+            tab.token += 1;
+            tab.sending = true;
+            tab.error = None;
+            tab.socket = None;
+            (job, tab.token)
         };
         self.draw_tab(host, id);
         let (shared, host, id) = (self.shared.clone(), host.clone(), id.to_string());
         self.runtime.spawn(async move {
-            let result = match http::send(resolved).await {
-                Ok(response) => tokio::task::spawn_blocking(move || {
-                    state::process(response, &checks, &extracts, &vars)
-                })
-                .await
-                .map_err(|e| e.to_string()),
-                Err(e) => Err(e),
-            };
+            let opened = async {
+                let mut request = job.request.clone();
+                let mut vars = job.vars.clone();
+                let own = request.pre_script.clone();
+                let scripts: Vec<&str> = job
+                    .pre
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(own.as_str()))
+                    .collect();
+                api::script::run_pre(&scripts, &mut request, &mut vars)?;
+                let resolved = request.resolve(&vars);
+                if let Some(e) = resolved.errors.first() {
+                    return Err(e.clone());
+                }
+                let redraw = {
+                    let (shared, host, id) = (shared.clone(), host.clone(), id.clone());
+                    move || {
+                        let api = lock(&shared);
+                        if let Some(tab) = api.tabs.get(&id) {
+                            host.render(&id, ui::tab(&api, tab));
+                        }
+                    }
+                };
+                socket::connect(&resolved, redraw).await
+            }
+            .await;
             let mut api = lock(&shared);
             let Some(tab) = api.tabs.get_mut(&id) else {
                 return;
             };
-            if tab.token != token || !tab.sending {
+            if tab.token != token {
                 return;
             }
             tab.sending = false;
-            let request = tab.request.clone();
-            let mut kept = Vec::new();
-            let entry = match result {
-                Ok(mut done) => {
-                    let entry = HistoryEntry {
-                        time: state::now(),
-                        request,
-                        status: Some(done.response.status),
-                        ms: done.response.ms,
-                        error: None,
-                    };
-                    kept = std::mem::take(&mut done.kept);
-                    tab.response = Some(ResponseView::new(done));
-                    tab.resp_section = RespSection::Body;
-                    entry
-                }
-                Err(error) => {
-                    tab.response = None;
-                    tab.error = Some(error.clone());
-                    HistoryEntry {
-                        time: state::now(),
-                        request,
-                        status: None,
-                        ms: 0,
-                        error: Some(error),
-                    }
-                }
-            };
-            // The values asked for go to the environment that is on.
-            let (mut notes, mut names) = (Vec::new(), Vec::new());
-            for (name, found) in kept {
-                match found {
-                    Ok(value) => {
-                        if api.set_variable(&name, &value) {
-                            names.push(name);
-                        } else {
-                            notes.push(t!("api.value_not_kept", name = name.as_str()).to_string());
-                        }
-                    }
-                    Err(e) => notes.push(format!("{name}: {e}")),
-                }
+            match opened {
+                Ok(session) => tab.socket = Some(session),
+                Err(e) => tab.error = Some(e),
             }
-            if !names.is_empty() {
-                api.save_environments();
-                notes.insert(
-                    0,
-                    t!("api.kept", names = names.join(", ").as_str()).to_string(),
-                );
-            }
-            if !notes.is_empty() {
-                if let Some(tab) = api.tabs.get_mut(&id) {
-                    tab.notice = Some(notes.join(" · "));
-                }
-            }
-            api.remember(entry);
             if let Some(tab) = api.tabs.get(&id) {
                 host.render(&id, ui::tab(&api, tab));
             }
-            host.render(PANEL, ui::panel(&api));
         });
     }
 
-    /// Runs every request of a collection, in order, and reports.
-    fn run_collection(&self, host: &Host, id: u64) {
-        let (requests, name, vars) = {
+    /// Runs the requests of a collection, a folder or one request, in order,
+    /// and reports.
+    fn run_steps(
+        &self,
+        host: &Host,
+        collection: u64,
+        target: Option<u64>,
+        options: runner::Options,
+    ) {
+        let (steps, name, vars) = {
             let mut api = self.api();
-            let Some(collection) = api.collection(id) else {
+            let Some(col) = api.collection(collection) else {
                 return;
             };
-            fn flat(items: &[Item], out: &mut Vec<Request>) {
-                for item in items {
-                    match item {
-                        Item::Request(r) => out.push(r.clone()),
-                        Item::Folder(f) => flat(&f.items, out),
-                    }
-                }
-            }
-            let mut requests = Vec::new();
-            flat(&collection.items, &mut requests);
-            if requests.is_empty() || api.running.is_some() {
+            if api.running.is_some() {
                 return;
             }
-            let name = collection.name.clone();
+            let steps = col.steps(target);
+            if steps.is_empty() {
+                return;
+            }
+            let name = col.name.clone();
             api.running = Some(name.clone());
-            (requests, name, api.variables())
-        };
-        host.notify(t!("api.running", name = name.as_str(), n = requests.len()).to_string());
-        let (shared, host) = (self.shared.clone(), host.clone());
-        self.runtime.spawn(async move {
-            let (results, kept) = checks::run_all(requests, vars).await;
-            let mut api = lock(&shared);
-            // Stopped meanwhile: what it found is dropped.
-            if api.running.as_deref() != Some(name.as_str()) {
-                return;
-            }
-            api.running = None;
-            let mut lines = Vec::new();
-            let (mut ok, mut bad) = (0, 0);
-            for r in &results {
-                let good = r.error.is_none() && r.failed.is_empty();
-                if good {
-                    ok += 1;
-                } else {
-                    bad += 1;
-                }
-                let mark = if good { "✓" } else { "✗" };
-                let how = match (&r.error, r.status) {
-                    (Some(e), _) => e.clone(),
-                    (None, Some(s)) => {
-                        format!("{s} · {} ms · {}", r.ms, t!("api.run_tests", n = r.passed))
+            let steps: Vec<runner::Step> = steps
+                .into_iter()
+                .map(|(path, request)| {
+                    let job = api.job_for(&request, Some((collection, request.id)));
+                    runner::Step {
+                        name: request.title(),
+                        path,
+                        job,
                     }
-                    _ => String::new(),
-                };
-                lines.push(format!("{mark} {} — {how}", r.name));
-                for f in &r.failed {
-                    lines.push(format!("      ✗ {f}"));
-                }
-            }
-            lines.insert(
-                0,
-                t!("api.run_summary", name = name.as_str(), ok = ok, bad = bad).to_string(),
-            );
+                })
+                .collect();
+            (steps, name, api.variables())
+        };
+        host.notify(t!("api.running", name = name.as_str(), n = steps.len()).to_string());
+        host.render(PANEL, ui::panel(&self.api()));
+        let (shared, host) = (self.shared.clone(), host.clone());
+        let task = self.runtime.spawn(async move {
+            let report = runner::run(steps, vars, &options).await;
+            let mut api = lock(&shared);
+            api.running = None;
+            api.run_handle = None;
             let mut changed = false;
-            for (variable, value) in kept {
-                changed |= api.set_variable(&variable, &value);
+            for (variable, value) in &report.kept {
+                changed |= api.set_variable(variable, value);
             }
             if changed {
                 api.save_environments();
             }
-            api.dialog = Some(Dialog::Report(t!("api.run_report").to_string(), lines));
+            api.last_run = Some((name, report));
+            api.dialog = Some(Dialog::RunResults(String::new()));
             host.render(PANEL, ui::panel(&api));
         });
+        self.api().run_handle = Some(task.abort_handle());
+    }
+
+    /// Gets a token for the sign-in of a tab (OAuth 2.0), opening the browser
+    /// when the flow asks the user.
+    fn oauth_get(&self, host: &Host, id: &str) {
+        let auth = {
+            let api = self.api();
+            let Some(tab) = api.tabs.get(id) else {
+                return;
+            };
+            let job = api.job_for(&tab.request, tab.origin);
+            job.request.auth.substituted(&job.vars)
+        };
+        self.oauth_run(host, auth, Some(id.to_string()));
+    }
+
+    fn oauth_run(&self, host: &Host, auth: model::Auth, tab: Option<String>) {
+        host.notify(t!("api.oauth_waiting").to_string());
+        let (shared, host) = (self.shared.clone(), host.clone());
+        self.runtime.spawn(async move {
+            let opener = host.clone();
+            let result = match auth.oauth_flow {
+                model::OAuthFlow::AuthorizationCode => {
+                    api::auth::authorize(&auth, move |url| opener.open_url(url)).await
+                }
+                _ => api::auth::access_token(&auth).await.map(|_| ()),
+            };
+            match result {
+                Ok(()) => host.notify(t!("api.oauth_done").to_string()),
+                Err(e) => host.error(e),
+            }
+            let api = lock(&shared);
+            match tab {
+                Some(id) => {
+                    if let Some(tab) = api.tabs.get(&id) {
+                        host.render(&id, ui::tab(&api, tab));
+                    }
+                }
+                None => host.render(PANEL, ui::panel(&api)),
+            }
+        });
+    }
+
+    /// Asks the server of a GraphQL request for its schema.
+    fn graphql_schema(&self, host: &Host, id: &str) {
+        let job = {
+            let api = self.api();
+            let Some(tab) = api.tabs.get(id) else {
+                return;
+            };
+            let mut job = api.job_for(&tab.request, tab.origin);
+            job.request = api::graphql::introspection_request(&job.request);
+            job
+        };
+        let (shared, host, id) = (self.shared.clone(), host.clone(), id.to_string());
+        self.runtime.spawn(async move {
+            let found = match pipeline::send(job, None).await {
+                Ok((response, _)) => serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .map(|v| api::graphql::entries(&v))
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            let mut api = lock(&shared);
+            if let Some(tab) = api.tabs.get_mut(&id) {
+                match found {
+                    Ok(entries) if !entries.is_empty() => tab.schema = entries,
+                    Ok(_) => tab.error = Some(t!("api.graphql_no_schema").to_string()),
+                    Err(e) => tab.error = Some(e),
+                }
+            }
+            if let Some(tab) = api.tabs.get(&id) {
+                host.render(&id, ui::tab(&api, tab));
+            }
+        });
+    }
+
+    /// Starts or stops the server that answers with the examples of a
+    /// collection.
+    fn mock_toggle(&self, host: &Host, collection: u64) {
+        if self.api().mocks.remove(&collection).is_some() {
+            host.notify(t!("api.mock_stopped").to_string());
+            return;
+        }
+        let routes = match self.api().collection(collection) {
+            Some(c) => api::mock::routes_of(c),
+            None => return,
+        };
+        if routes.is_empty() {
+            host.error(t!("api.mock_no_routes").to_string());
+            return;
+        }
+        match self.runtime.block_on(api::mock::start(routes, 0)) {
+            Ok(mock) => {
+                let (port, n) = (mock.port, mock.routes);
+                self.api().mocks.insert(collection, mock);
+                let url = format!("http://127.0.0.1:{port}");
+                host.copy(url.clone());
+                host.notify(t!("api.mock_started", url = url.as_str(), n = n).to_string());
+            }
+            Err(e) => host.error(e),
+        }
+    }
+
+    /// Brings a collection made from an OpenAPI description up to date.
+    fn resync(&self, host: &Host, collection: u64) {
+        let source = self
+            .api()
+            .collection(collection)
+            .map(|c| c.source.clone())
+            .unwrap_or_default();
+        let path = if !source.is_empty() && std::path::Path::new(&source).is_file() {
+            std::path::PathBuf::from(source)
+        } else {
+            match host.pick_file(t!("api.resync"), &["json", "yaml", "yml"]) {
+                Ok(Some(p)) => p,
+                _ => return,
+            }
+        };
+        let imported = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|text| {
+                openapi::import_if_openapi(&text)
+                    .unwrap_or_else(|| Err(t!("api.err_not_openapi").to_string()))
+            });
+        let mut api = self.api();
+        let lines = match imported {
+            Ok(imported) => {
+                let mut next = api.next_id;
+                let report = match api.collection_mut(collection) {
+                    Some(col) => {
+                        col.source = path.to_string_lossy().into_owned();
+                        api::sync::sync(col, imported, &mut next)
+                    }
+                    None => return,
+                };
+                api.next_id = next;
+                api.save_collection(collection);
+                let mut lines = Vec::new();
+                for (label, list) in [
+                    (t!("api.resync_added"), &report.added),
+                    (t!("api.resync_updated"), &report.updated),
+                    (t!("api.resync_kept"), &report.kept),
+                    (t!("api.resync_gone"), &report.gone),
+                ] {
+                    if !list.is_empty() {
+                        lines.push(format!("{label} ({}):", list.len()));
+                        lines.extend(list.iter().map(|n| format!("   {n}")));
+                    }
+                }
+                if lines.is_empty() {
+                    lines.push(t!("api.resync_nothing").to_string());
+                }
+                lines
+            }
+            Err(e) => vec![e],
+        };
+        api.dialog = Some(Dialog::Report(t!("api.resync").to_string(), lines));
     }
 
     /// A file of Postman or OpenAPI, picked by the user.
     fn import(&self, host: &Host) {
-        let Ok(Some(path)) = host.pick_file(t!("api.import"), &["json", "yaml", "yml"]) else {
+        let Ok(Some(path)) =
+            host.pick_file(t!("api.import"), &["json", "yaml", "yml", "har", "bru"])
+        else {
             return;
         };
         let text = match std::fs::read_to_string(&path) {
@@ -480,11 +840,47 @@ impl ApiPlugin {
             }
             return;
         }
-        let read =
-            openapi::import_if_openapi(&text).unwrap_or_else(|| postman::import_collection(&text));
+        let from_openapi = openapi::import_if_openapi(&text);
+        let is_openapi = from_openapi.is_some();
+        let read = match from_openapi {
+            Some(read) => read,
+            None if api::har::is_har(&text) => api::har::import(&text),
+            None if api::insomnia::is_insomnia(&text) => api::insomnia::import(&text),
+            None if path.extension().is_some_and(|e| e == "bru") => api::bruno::import_file(&text),
+            None => postman::import_collection(&text),
+        };
+        self.add_imported(
+            &mut api,
+            host,
+            read,
+            is_openapi.then(|| path.to_string_lossy().into_owned()),
+        );
+    }
+
+    /// A folder of Bruno, picked by the user.
+    fn import_bruno(&self, host: &Host) {
+        let Ok(Some(path)) = host.pick_folder(t!("api.import_bruno")) else {
+            return;
+        };
+        let read = api::bruno::import_dir(&path);
+        let mut api = self.api();
+        self.add_imported(&mut api, host, read, None);
+    }
+
+    /// What an import found goes in the collections (and the environments).
+    fn add_imported(
+        &self,
+        api: &mut MutexGuard<'_, Api>,
+        host: &Host,
+        read: Result<postman::Imported, String>,
+        source: Option<String>,
+    ) {
         match read {
             Ok(imported) => {
                 let mut collection = imported.collection;
+                if let Some(source) = source {
+                    collection.source = source;
+                }
                 collection.id = api.new_id();
                 let mut next = api.next_id;
                 collection.number(&mut next);
@@ -503,6 +899,12 @@ impl ApiPlugin {
                         vars: imported.variables,
                     };
                     lines.push(t!("api.imported_vars", name = name.as_str()).to_string());
+                    api.environments.push(env);
+                    api.save_environments();
+                }
+                for mut env in imported.environments {
+                    env.id = api.new_id();
+                    lines.push(t!("api.imported_vars", name = env.name.as_str()).to_string());
                     api.environments.push(env);
                     api.save_environments();
                 }
@@ -552,6 +954,7 @@ impl ApiPlugin {
                             id,
                             name,
                             items: Vec::new(),
+                            ..Collection::default()
                         });
                         api.open.insert(id);
                         api.save_collection(id);
@@ -565,6 +968,7 @@ impl ApiPlugin {
                                 id,
                                 name,
                                 items: Vec::new(),
+                                ..Folder::default()
                             }));
                             api.open.insert(c);
                             api.open.insert(id);
@@ -619,6 +1023,8 @@ impl ApiPlugin {
                 match what {
                     Removal::Item(c, 0) => {
                         api.collections.retain(|col| col.id != c);
+                        // Its mock server goes with it.
+                        api.mocks.remove(&c);
                         store::delete_collection(c);
                         api.picked = None;
                     }
@@ -691,6 +1097,7 @@ impl ApiPlugin {
                 })
             }
             ("import", _) => self.import(host),
+            ("import_bruno", _) => self.import_bruno(host),
             ("import_curl", _) => {
                 let mut api = self.api();
                 api.curl.clear();
@@ -752,6 +1159,8 @@ impl ApiPlugin {
                     let id = api.new_id();
                     let mut request = Request::new(&t!("api.untitled"));
                     request.id = id;
+                    // In a tree, a request takes what its folders give.
+                    request.auth.kind = model::AuthKind::Inherit;
                     let Some(list) = api.collection_mut(c).and_then(|col| col.items_of(folder))
                     else {
                         return;
@@ -833,7 +1242,8 @@ impl ApiPlugin {
                 let api = self.api();
                 if let Some((c, id)) = api.picked {
                     if let Some(request) = api.collection(c).and_then(|col| col.request(id)) {
-                        host.copy(curl::export(&request.resolve(&api.variables())));
+                        let job = api.job_for(request, Some((c, id)));
+                        host.copy(curl::export(&job.request.resolve(&job.vars)));
                         host.notify(t!("api.curl_copied").to_string());
                     }
                 }
@@ -842,26 +1252,332 @@ impl ApiPlugin {
             ("run", _) => {
                 let picked = self.api().picked;
                 if let Some((c, _)) = picked {
-                    self.run_collection(host, c);
+                    self.run_steps(host, c, None, runner::Options::default());
                 }
             }
             ("cancel_run", _) => {
-                self.api().running = None;
+                {
+                    let mut api = self.api();
+                    api.running = None;
+                    if let Some(handle) = api.run_handle.take() {
+                        handle.abort();
+                    }
+                }
                 host.notify(t!("api.run_stopped").to_string());
             }
             ("export", _) => {
-                let picked = self.api().picked;
+                let mut api = self.api();
+                if let Some((c, _)) = api.picked {
+                    api.dialog = Some(Dialog::Export { collection: c });
+                }
+            }
+            ("export_format", _) => {
+                self.api().export_format = text();
+                return;
+            }
+            ("export_go", _) => {
+                let (picked, format) = {
+                    let api = self.api();
+                    (
+                        api.picked,
+                        if api.export_format.is_empty() {
+                            ui::EXPORT_FORMATS[0].to_string()
+                        } else {
+                            api.export_format.clone()
+                        },
+                    )
+                };
                 let exported = picked.and_then(|(c, _)| {
-                    self.api().collection(c).map(|col| {
-                        (
+                    let api = self.api();
+                    let vars = api.variables();
+                    api.collection(c).map(|col| match format.as_str() {
+                        "OpenAPI" => (format!("{}.openapi.json", col.name), openapi::export(col)),
+                        "HAR" => (format!("{}.har", col.name), api::har::export(col, &vars)),
+                        _ => (
                             format!("{}.postman_collection.json", col.name),
                             postman::export_collection(col),
-                        )
+                        ),
                     })
+                });
+                self.api().dialog = None;
+                if let Some((name, text)) = exported {
+                    self.export(host, name, text);
+                }
+            }
+            ("scope", _) => {
+                let mut api = self.api();
+                if let Some((c, id)) = api.picked {
+                    api.dialog = Some(Dialog::Scope {
+                        collection: c,
+                        id,
+                        section: state::ScopeSection::Variables,
+                    });
+                }
+            }
+            ("scope_sec", key) => {
+                let mut api = self.api();
+                if let Some(Dialog::Scope { section, .. }) = api.dialog.as_mut() {
+                    *section = match key {
+                        "headers" => state::ScopeSection::Headers,
+                        "auth" => state::ScopeSection::Auth,
+                        "scripts" => state::ScopeSection::Scripts,
+                        _ => state::ScopeSection::Variables,
+                    };
+                }
+            }
+            ("sadd" | "sdel" | "son" | "sk" | "sv", _) => {
+                let (list, index) = rest.split_once(':').map_or((rest, ""), |(l, i)| (l, i));
+                let i = index.parse::<usize>().ok();
+                let checked = event.checked().unwrap_or(false);
+                let mut api = self.api();
+                let Some(Dialog::Scope { collection, id, .. }) = api.dialog.clone() else {
+                    return;
+                };
+                let Some(scope) = api.collection_mut(collection).and_then(|c| c.scope_mut(id))
+                else {
+                    return;
+                };
+                let pairs = if list == "svars" {
+                    &mut scope.vars
+                } else {
+                    &mut scope.headers
+                };
+                match head {
+                    "sadd" => pairs.push(Pair::default()),
+                    "sdel" => {
+                        if let Some(i) = i.filter(|i| *i < pairs.len()) {
+                            pairs.remove(i);
+                        }
+                    }
+                    _ => {
+                        let Some(p) = i.and_then(|i| pairs.get_mut(i)) else {
+                            return;
+                        };
+                        match head {
+                            "son" => p.enabled = checked,
+                            "sk" => {
+                                p.key = text();
+                                api.save_collection(collection);
+                                return;
+                            }
+                            _ => {
+                                p.value = text();
+                                api.save_collection(collection);
+                                return;
+                            }
+                        }
+                    }
+                }
+                api.save_collection(collection);
+            }
+            ("sau", field) => {
+                let (text, checked) = (text(), event.checked().unwrap_or(false));
+                let mut api = self.api();
+                let Some(Dialog::Scope { collection, id, .. }) = api.dialog.clone() else {
+                    return;
+                };
+                let Some(scope) = api.collection_mut(collection).and_then(|c| c.scope_mut(id))
+                else {
+                    return;
+                };
+                let redraw = set_auth_field(&mut scope.auth, field, text, checked);
+                api.save_collection(collection);
+                if !redraw {
+                    return;
+                }
+            }
+            ("spre" | "spost", _) => {
+                let value = text()
+                    .strip_suffix('\n')
+                    .map(str::to_string)
+                    .unwrap_or_else(text);
+                let mut api = self.api();
+                let Some(Dialog::Scope { collection, id, .. }) = api.dialog.clone() else {
+                    return;
+                };
+                if let Some(scope) = api.collection_mut(collection).and_then(|c| c.scope_mut(id)) {
+                    if head == "spre" {
+                        scope.pre_script = value;
+                    } else {
+                        scope.post_script = value;
+                    }
+                }
+                api.save_collection(collection);
+                return;
+            }
+            ("soauth_get", _) => {
+                let auth = {
+                    let api = self.api();
+                    match &api.dialog {
+                        Some(Dialog::Scope { collection, id, .. }) => api
+                            .collection(*collection)
+                            .and_then(|c| c.scope(*id))
+                            .map(|s| s.auth.substituted(&api.variables())),
+                        _ => None,
+                    }
+                };
+                if let Some(auth) = auth {
+                    self.oauth_run(host, auth, None);
+                }
+                return;
+            }
+            ("soauth_forget", _) => {
+                let api = self.api();
+                if let Some(Dialog::Scope { collection, id, .. }) = &api.dialog {
+                    if let Some(scope) = api.collection(*collection).and_then(|c| c.scope(*id)) {
+                        api::auth::forget_token(&scope.auth.substituted(&api.variables()));
+                    }
+                }
+            }
+            ("run_setup", _) => {
+                let mut api = self.api();
+                if let Some((c, id)) = api.picked {
+                    api.run_setup = state::RunSetup::default();
+                    api.dialog = Some(Dialog::RunSetup {
+                        collection: c,
+                        target: id,
+                    });
+                }
+            }
+            ("run_request", _) => {
+                let picked = self.api().picked;
+                if let Some((c, id)) = picked {
+                    self.run_steps(host, c, Some(id), runner::Options::default());
+                }
+                return;
+            }
+            ("run_data_pick", _) => {
+                let Ok(Some(path)) = host.pick_file(t!("api.run_data_pick"), &["csv", "json"])
+                else {
+                    return;
+                };
+                let mut api = self.api();
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| runner::parse_data(&t))
+                {
+                    Ok(rows) => {
+                        api.run_setup.data_path = path.to_string_lossy().into_owned();
+                        api.run_setup.rows = rows;
+                        api.run_setup.error = None;
+                    }
+                    Err(e) => api.run_setup.error = Some(e),
+                }
+            }
+            ("run_data_clear", _) => {
+                let mut api = self.api();
+                api.run_setup.data_path.clear();
+                api.run_setup.rows.clear();
+            }
+            ("run_delay", _) => {
+                let digits: String = text()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .take(6)
+                    .collect();
+                self.api().run_setup.delay_ms = digits.parse().unwrap_or(0);
+                return;
+            }
+            ("run_bail", _) => {
+                self.api().run_setup.stop_on_failure = event.checked().unwrap_or(false)
+            }
+            ("run_go", _) => {
+                let (target, options) = {
+                    let mut api = self.api();
+                    let target = match &api.dialog {
+                        Some(Dialog::RunSetup { collection, target }) => {
+                            Some((*collection, *target))
+                        }
+                        _ => None,
+                    };
+                    let options = runner::Options {
+                        rows: api.run_setup.rows.clone(),
+                        delay_ms: api.run_setup.delay_ms,
+                        stop_on_failure: api.run_setup.stop_on_failure,
+                    };
+                    api.dialog = None;
+                    (target, options)
+                };
+                if let Some((c, id)) = target {
+                    let on = if id == 0 { None } else { Some(id) };
+                    self.run_steps(host, c, on, options);
+                }
+                return;
+            }
+            ("run_junit" | "run_json", _) => {
+                let exported = self.api().last_run.as_ref().map(|(name, report)| {
+                    if head == "run_junit" {
+                        (format!("{name}.junit.xml"), runner::junit(report, name))
+                    } else {
+                        (format!("{name}.run.json"), runner::json(report, name))
+                    }
                 });
                 if let Some((name, text)) = exported {
                     self.export(host, name, text);
                 }
+                return;
+            }
+            ("mock_toggle", _) => {
+                let picked = self.api().picked;
+                if let Some((c, _)) = picked {
+                    self.mock_toggle(host, c);
+                }
+            }
+            ("resync", _) => {
+                let picked = self.api().picked;
+                if let Some((c, _)) = picked {
+                    self.resync(host, c);
+                }
+            }
+            ("cookies", _) => self.api().dialog = Some(Dialog::Cookies),
+            ("cookie_del", i) => {
+                if let Some(c) = i
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| http::cookie_rows().into_iter().nth(i))
+                {
+                    http::cookie_remove(&c.host, &c.name, &c.path);
+                }
+            }
+            ("cookie_val", i) => {
+                if let Some(mut c) = i
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| http::cookie_rows().into_iter().nth(i))
+                {
+                    c.value = text();
+                    http::cookie_set(c);
+                    http::persist_cookies();
+                }
+                return;
+            }
+            ("cookie_new_host", _) => {
+                self.api().new_cookie.0 = text();
+                return;
+            }
+            ("cookie_new_name", _) => {
+                self.api().new_cookie.1 = text();
+                return;
+            }
+            ("cookie_new_value", _) => {
+                self.api().new_cookie.2 = text();
+                return;
+            }
+            ("cookie_add", _) => {
+                let mut api = self.api();
+                let (host_name, name, value) = std::mem::take(&mut api.new_cookie);
+                http::cookie_set(http::CookieRow {
+                    host: host_name.trim().to_string(),
+                    name: name.trim().to_string(),
+                    value,
+                    path: "/".into(),
+                    secure: false,
+                });
+                http::persist_cookies();
+            }
+            ("cookies_clear", _) => {
+                http::cookies_clear("");
+                http::persist_cookies();
             }
             ("history", _) => {
                 let at = text()
@@ -1027,6 +1743,98 @@ impl ApiPlugin {
         match head {
             "send" => return self.send(host, id),
             "save" => return self.save(host, id),
+            "cancel" => return self.cancel(host, id),
+            "oauth_get" => return self.oauth_get(host, id),
+            "oauth_forget" => {
+                let api = self.api();
+                if let Some(tab) = api.tabs.get(id) {
+                    let job = api.job_for(&tab.request, tab.origin);
+                    api::auth::forget_token(&job.request.auth.substituted(&job.vars));
+                }
+            }
+            "gql_schema" => return self.graphql_schema(host, id),
+            "copy_code" => {
+                let api = self.api();
+                if let Some(tab) = api.tabs.get(id) {
+                    let job = api.job_for(&tab.request, tab.origin);
+                    let language = tab
+                        .code_language
+                        .clone()
+                        .unwrap_or_else(|| codegen::LANGUAGES[0].to_string());
+                    host.copy(codegen::generate(
+                        &language,
+                        &job.request.resolve(&job.vars),
+                    ));
+                    host.notify(t!("api.code_copied").to_string());
+                }
+                return;
+            }
+            "ws_message" => {
+                if let Some(tab) = self.api().tabs.get_mut(id) {
+                    tab.message = text;
+                }
+                return;
+            }
+            "ws_send" => {
+                let sent = {
+                    let mut api = self.api();
+                    api.tabs.get_mut(id).and_then(|tab| {
+                        let message = std::mem::take(&mut tab.message);
+                        let session = tab.socket.as_ref()?;
+                        (!message.is_empty()).then(|| session.send(message))
+                    })
+                };
+                if sent == Some(false) {
+                    host.error(t!("api.ws_gone").to_string());
+                }
+                self.draw_tab(host, id);
+                return;
+            }
+            "ws_close" => {
+                if let Some(session) = self.api().tabs.get(id).and_then(|t| t.socket.as_ref()) {
+                    session.close();
+                }
+                return;
+            }
+            "ws_clear" => {
+                if let Some(tab) = self.api().tabs.get_mut(id) {
+                    tab.socket = None;
+                }
+            }
+            "example_save" => {
+                let mut api = self.api();
+                if let Some(tab) = api.tabs.get_mut(id) {
+                    if let Some(view) = &tab.response {
+                        let r = &view.response;
+                        let name = format!("{} {}", r.status, r.reason).trim().to_string();
+                        let example = model::Example {
+                            name: name.clone(),
+                            status: r.status,
+                            headers: r
+                                .headers
+                                .iter()
+                                .filter(|(k, _)| {
+                                    !matches!(
+                                        k.to_ascii_lowercase().as_str(),
+                                        "content-length"
+                                            | "content-encoding"
+                                            | "transfer-encoding"
+                                            | "connection"
+                                            | "set-cookie"
+                                    )
+                                })
+                                .cloned()
+                                .collect(),
+                            body: view.text(),
+                            time: state::now(),
+                        };
+                        // The same name is replaced, not kept twice.
+                        tab.request.examples.retain(|e| e.name != name);
+                        tab.request.examples.push(example);
+                        tab.resp_section = RespSection::Examples;
+                    }
+                }
+            }
             "resp_search_next" => {
                 // From the cursor of the body (after the match selected).
                 let at = host.editor_state(id, "resp").ok();
@@ -1045,7 +1853,8 @@ impl ApiPlugin {
             "copy_curl" => {
                 let api = self.api();
                 if let Some(tab) = api.tabs.get(id) {
-                    host.copy(curl::export(&tab.request.resolve(&api.variables())));
+                    let job = api.job_for(&tab.request, tab.origin);
+                    host.copy(curl::export(&job.request.resolve(&job.vars)));
                     host.notify(t!("api.curl_copied").to_string());
                 }
                 return;
@@ -1120,10 +1929,43 @@ impl ApiPlugin {
                             r.method = *m;
                         }
                     }
-                    "cancel" => {
-                        tab.sending = false;
-                        tab.token += 1;
-                        tab.notice = Some(t!("api.cancelled").to_string());
+                    "au" => {
+                        redraw = set_auth_field(&mut r.auth, a, text, checked);
+                    }
+                    "pre_script" => {
+                        r.pre_script = text.strip_suffix('\n').unwrap_or(&text).to_string();
+                        redraw = false;
+                    }
+                    "post_script" => {
+                        r.post_script = text.strip_suffix('\n').unwrap_or(&text).to_string();
+                        redraw = false;
+                    }
+                    "gql_vars" => {
+                        r.body.variables = text.strip_suffix('\n').unwrap_or(&text).to_string();
+                        redraw = false;
+                    }
+                    "gql_fields" => {
+                        // A field of the schema goes in the query.
+                        let at = text.parse::<usize>().ok();
+                        if let Some(entry) = at.and_then(|i| tab.schema.get(i)) {
+                            if !r.body.text.is_empty() && !r.body.text.ends_with('\n') {
+                                r.body.text.push('\n');
+                            }
+                            r.body.text.push_str(&entry.snippet);
+                        }
+                    }
+                    "code_language" => tab.code_language = Some(text),
+                    "diff_with" => tab.compare = Some(text),
+                    "example_diff" => {
+                        if let Some(e) = index(a).and_then(|i| r.examples.get(i)) {
+                            tab.compare = Some(e.name.clone());
+                            tab.resp_section = RespSection::Diff;
+                        }
+                    }
+                    "example_del" => {
+                        if let Some(i) = index(a).filter(|i| *i < r.examples.len()) {
+                            r.examples.remove(i);
+                        }
                     }
                     "save_target" => {
                         let target = api
@@ -1142,6 +1984,8 @@ impl ApiPlugin {
                             "auth" => ReqSection::Auth,
                             "settings" => ReqSection::Settings,
                             "tests" => ReqSection::Tests,
+                            "scripts" => ReqSection::Scripts,
+                            "code" => ReqSection::Code,
                             _ => ReqSection::Params,
                         }
                     }
@@ -1287,6 +2131,10 @@ impl ApiPlugin {
                             "headers" => RespSection::Headers,
                             "cookies" => RespSection::Cookies,
                             "tests" => RespSection::Tests,
+                            "timing" => RespSection::Timing,
+                            "console" => RespSection::Console,
+                            "diff" => RespSection::Diff,
+                            "examples" => RespSection::Examples,
                             _ => RespSection::Body,
                         }
                     }
@@ -1371,6 +2219,15 @@ impl ApiPlugin {
                 self.draft.verify_tls,
             ),
             field(
+                t!("api.persist_cookies_title").to_string(),
+                t!("api.persist_cookies_hint").to_string(),
+            ),
+            checkbox(
+                "persist_cookies",
+                t!("api.persist_cookies"),
+                self.draft.persist_cookies,
+            ),
+            field(
                 t!("api.default_headers_title").to_string(),
                 t!("api.default_headers").to_string(),
             ),
@@ -1393,16 +2250,27 @@ impl ApiPlugin {
             self.network.follow_redirects != self.draft.follow_redirects,
             self.network.verify_tls != self.draft.verify_tls,
             self.network.headers != self.draft.headers,
+            self.network.persist_cookies != self.draft.persist_cookies,
         ]
         .into_iter()
         .filter(|changed| *changed)
         .count()
     }
 
+    /// The cookies are kept in a file or not, as the settings say.
+    fn apply_cookies(&self) {
+        http::set_cookie_store(
+            self.network
+                .persist_cookies
+                .then(|| self.data_dir.join("cookies.json")),
+        );
+    }
+
     /// The client follows the draft, and it is kept in the data folder.
     fn keep_network(&mut self) {
         self.network = self.draft.clone();
         self.network.apply();
+        self.apply_cookies();
         if let Ok(json) = serde_json::to_string_pretty(&self.network) {
             let _ =
                 fsutil::write_atomic(&self.data_dir.join("settings.json"), json.as_bytes(), false);
@@ -1420,6 +2288,7 @@ impl Plugin for ApiPlugin {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         self.network.apply();
+        self.apply_cookies();
         self.draft = self.network.clone();
         let mut api = Api::load();
         // The requests open in tabs the last time.
@@ -1486,6 +2355,9 @@ impl Plugin for ApiPlugin {
                     }
                     "default_verify_tls" => {
                         self.draft.verify_tls = event.checked().unwrap_or(false)
+                    }
+                    "persist_cookies" => {
+                        self.draft.persist_cookies = event.checked().unwrap_or(false)
                     }
                     _ => return,
                 }
@@ -1564,6 +2436,13 @@ impl Plugin for ApiPlugin {
 }
 
 fn main() -> std::io::Result<()> {
+    // `api run …` runs a collection without the editor.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("run") {
+        let (text, code) = cli::run(&args[1..]);
+        println!("{text}");
+        std::process::exit(code);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1581,6 +2460,56 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod settings_tests {
+    /// Every text the code asks for exists in both languages, with the same
+    /// placeholders, and the two files have the same keys.
+    #[test]
+    fn every_text_asked_for_is_in_both_languages() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |name: &str| -> std::collections::BTreeMap<String, String> {
+            serde_json::from_str(&std::fs::read_to_string(root.join("locales").join(name)).unwrap())
+                .unwrap()
+        };
+        let (en, fr) = (read("en.json"), read("fr.json"));
+        assert_eq!(
+            en.keys().collect::<Vec<_>>(),
+            fr.keys().collect::<Vec<_>>(),
+            "the two languages have the same keys"
+        );
+        let mut files = Vec::new();
+        sources(&root.join("src"), &mut files);
+        let ask = regex::Regex::new(r#"t!\(\s*"([A-Za-z0-9_.]+)""#).unwrap();
+        let placeholder = regex::Regex::new(r"%\{([a-z_]+)\}").unwrap();
+        let mut missing = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for key in ask.captures_iter(&text).map(|c| c[1].to_string()) {
+                if !en.contains_key(&key) {
+                    missing.push(format!("{key} ({})", file.display()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "texts missing: {missing:?}");
+        for (key, english) in &en {
+            let names = |t: &str| -> std::collections::BTreeSet<String> {
+                placeholder
+                    .captures_iter(t)
+                    .map(|c| c[1].to_string())
+                    .collect()
+            };
+            assert_eq!(names(english), names(&fr[key]), "placeholders of {key}");
+        }
+    }
+
     use super::*;
 
     fn plugin() -> ApiPlugin {
@@ -1600,7 +2529,7 @@ mod settings_tests {
     #[test]
     fn the_fields_say_what_they_are_in_a_bubble() {
         let page = serde_json::to_string(&plugin().settings_view()).unwrap();
-        assert_eq!(page.matches("\"type\":\"help\"").count(), 6);
+        assert_eq!(page.matches("\"type\":\"help\"").count(), 7);
         assert!(page.contains("ca_file") && page.contains("proxy"));
         assert!(page.contains("default_headers") && page.contains("default_timeout"));
     }

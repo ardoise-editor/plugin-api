@@ -495,6 +495,24 @@ pub fn export(request: &Resolved) -> String {
     if request.settings.timeout_secs > 0 {
         parts.push(format!("--max-time {}", request.settings.timeout_secs));
     }
+    match &request.post_auth {
+        super::model::PostAuth::Digest { username, password } => parts.push(format!(
+            "--digest -u {}",
+            quote(&format!("{username}:{password}"))
+        )),
+        super::model::PostAuth::Aws {
+            access_key,
+            secret_key,
+            region,
+            service,
+            ..
+        } => parts.push(format!(
+            "--aws-sigv4 {} -u {}",
+            quote(&format!("aws:amz:{region}:{service}")),
+            quote(&format!("{access_key}:{secret_key}"))
+        )),
+        super::model::PostAuth::None => {}
+    }
     for (k, v) in &request.headers {
         // What the app adds on its own is not part of the command.
         let default = (k.eq_ignore_ascii_case("user-agent") && v.starts_with("Ardoise/"))

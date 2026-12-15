@@ -104,12 +104,15 @@ pub enum BodyKind {
     /// with `@` being a file to send.
     Multipart,
     File,
+    /// A GraphQL query (`text`) and its variables (`variables`), sent as JSON.
+    GraphQl,
 }
 
 impl BodyKind {
-    pub const ALL: [BodyKind; 6] = [
+    pub const ALL: [BodyKind; 7] = [
         BodyKind::None,
         BodyKind::Json,
+        BodyKind::GraphQl,
         BodyKind::Text,
         BodyKind::Form,
         BodyKind::Multipart,
@@ -127,6 +130,8 @@ pub struct Body {
     pub form: Vec<Pair>,
     /// The file sent as it is.
     pub file: String,
+    /// The variables of a GraphQL query, as JSON.
+    pub variables: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,14 +142,44 @@ pub enum AuthKind {
     Bearer,
     Basic,
     ApiKey,
+    /// The sign-in of the folder or the collection the request is in.
+    Inherit,
+    OAuth2,
+    Digest,
+    AwsSigV4,
+    /// A token signed with a secret (HS256, HS384 or HS512).
+    Jwt,
 }
 
 impl AuthKind {
-    pub const ALL: [AuthKind; 4] = [
+    pub const ALL: [AuthKind; 9] = [
         AuthKind::None,
+        AuthKind::Inherit,
         AuthKind::Bearer,
         AuthKind::Basic,
         AuthKind::ApiKey,
+        AuthKind::OAuth2,
+        AuthKind::Digest,
+        AuthKind::AwsSigV4,
+        AuthKind::Jwt,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFlow {
+    #[default]
+    ClientCredentials,
+    /// The browser asks the user, the code is exchanged with PKCE.
+    AuthorizationCode,
+    Password,
+}
+
+impl OAuthFlow {
+    pub const ALL: [OAuthFlow; 3] = [
+        OAuthFlow::ClientCredentials,
+        OAuthFlow::AuthorizationCode,
+        OAuthFlow::Password,
     ];
 }
 
@@ -159,6 +194,24 @@ pub struct Auth {
     pub key_value: String,
     /// An API key goes in a header (`true`) or in the address.
     pub key_in_header: bool,
+    pub oauth_flow: OAuthFlow,
+    pub token_url: String,
+    pub auth_url: String,
+    /// Where the browser comes back after the sign-in (a local address).
+    pub redirect_uri: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scope: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: String,
+    pub region: String,
+    pub service: String,
+    /// The algorithm of a JWT: `HS256`, `HS384` or `HS512`.
+    pub jwt_alg: String,
+    pub jwt_secret: String,
+    /// The claims of a JWT, as JSON (`exp` and `iat` are added when absent).
+    pub jwt_payload: String,
 }
 
 impl Default for Auth {
@@ -171,7 +224,53 @@ impl Default for Auth {
             key_name: String::new(),
             key_value: String::new(),
             key_in_header: true,
+            oauth_flow: OAuthFlow::ClientCredentials,
+            token_url: String::new(),
+            auth_url: String::new(),
+            redirect_uri: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            scope: String::new(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: String::new(),
+            region: String::new(),
+            service: String::new(),
+            jwt_alg: "HS256".to_string(),
+            jwt_secret: String::new(),
+            jwt_payload: String::new(),
         }
+    }
+}
+
+impl Auth {
+    /// The fields of an OAuth 2.0 sign-in with their `{{variables}}` filled in.
+    pub fn substituted(&self, vars: &HashMap<String, String>) -> Auth {
+        let sub = |text: &str| substitute(text.trim(), vars, &mut Vec::new());
+        Auth {
+            token_url: sub(&self.token_url),
+            auth_url: sub(&self.auth_url),
+            redirect_uri: sub(&self.redirect_uri),
+            client_id: sub(&self.client_id),
+            client_secret: substitute(&self.client_secret, vars, &mut Vec::new()),
+            scope: sub(&self.scope),
+            username: substitute(&self.username, vars, &mut Vec::new()),
+            password: substitute(&self.password, vars, &mut Vec::new()),
+            ..self.clone()
+        }
+    }
+
+    /// The credentials, by the name they have in the keychain.
+    pub fn secrets_mut(&mut self) -> [(&'static str, &mut String); 7] {
+        [
+            ("apiauth:token", &mut self.token),
+            ("apiauth:password", &mut self.password),
+            ("apiauth:key", &mut self.key_value),
+            ("apiauth:client_secret", &mut self.client_secret),
+            ("apiauth:secret_key", &mut self.secret_key),
+            ("apiauth:session_token", &mut self.session_token),
+            ("apiauth:jwt_secret", &mut self.jwt_secret),
+        ]
     }
 }
 
@@ -246,10 +345,17 @@ pub enum CheckOp {
     Exists,
     /// A regular expression.
     Matches,
+    /// One of a list (`a, b, c` or a JSON list).
+    In,
+    /// The type of a JSON value: `string`, `number`, `integer`, `boolean`,
+    /// `null`, `array`, `object`.
+    TypeIs,
+    /// A JSON value that follows a JSON Schema.
+    Schema,
 }
 
 impl CheckOp {
-    pub const ALL: [CheckOp; 8] = [
+    pub const ALL: [CheckOp; 11] = [
         CheckOp::Equals,
         CheckOp::NotEquals,
         CheckOp::Contains,
@@ -258,6 +364,9 @@ impl CheckOp {
         CheckOp::Greater,
         CheckOp::Exists,
         CheckOp::Matches,
+        CheckOp::In,
+        CheckOp::TypeIs,
+        CheckOp::Schema,
     ];
 }
 
@@ -272,6 +381,9 @@ impl std::fmt::Display for CheckOp {
             CheckOp::Greater => t!("api.op_greater"),
             CheckOp::Exists => t!("api.op_exists"),
             CheckOp::Matches => t!("api.op_matches"),
+            CheckOp::In => t!("api.op_in"),
+            CheckOp::TypeIs => t!("api.op_type"),
+            CheckOp::Schema => t!("api.op_schema"),
         })
     }
 }
@@ -367,6 +479,27 @@ pub struct Request {
     pub checks: Vec<Check>,
     /// Values of the answer kept for the next requests.
     pub extracts: Vec<Extract>,
+    /// A script that runs before the request is made ready.
+    pub pre_script: String,
+    /// A script that runs on the answer.
+    pub post_script: String,
+    /// Answers kept as examples (they are what the mock server says).
+    pub examples: Vec<Example>,
+    /// `GET /pets/{id}` for a request made from an OpenAPI description.
+    pub sync_key: String,
+    /// The request as the description last made it, to merge a new one.
+    pub sync_base: Option<Box<Request>>,
+}
+
+/// An answer kept with its request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Example {
+    pub name: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub time: String,
 }
 
 impl Request {
@@ -375,6 +508,30 @@ impl Request {
             name: name.to_string(),
             ..Request::default()
         }
+    }
+
+    /// The request with what its folders and its collection give it: their
+    /// headers (unless it sets the same) and their sign-in (when it says to
+    /// inherit it).
+    pub fn with_scope(&self, inherited: &Inherited) -> Request {
+        let mut out = self.clone();
+        let mut headers: Vec<Pair> = inherited
+            .headers
+            .iter()
+            .filter(|h| {
+                !self
+                    .headers
+                    .iter()
+                    .any(|own| own.enabled && own.key.trim().eq_ignore_ascii_case(h.key.trim()))
+            })
+            .cloned()
+            .collect();
+        headers.extend(self.headers.iter().cloned());
+        out.headers = headers;
+        if self.auth.kind == AuthKind::Inherit {
+            out.auth = inherited.auth.clone().unwrap_or_default();
+        }
+        out
     }
 
     /// What the request is called in a list: its name, or else its address.
@@ -396,6 +553,89 @@ pub struct Folder {
     pub id: u64,
     pub name: String,
     pub items: Vec<Item>,
+    #[serde(skip_serializing_if = "Scope::is_empty")]
+    pub scope: Scope,
+}
+
+/// What a collection or a folder gives to the requests under it: variables,
+/// headers, a sign-in, scripts. A request can set its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub vars: Vec<Pair>,
+    pub headers: Vec<Pair>,
+    /// `Inherit` (the default): nothing is said here.
+    pub auth: Auth,
+    pub pre_script: String,
+    pub post_script: String,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Scope {
+            vars: Vec::new(),
+            headers: Vec::new(),
+            auth: Auth {
+                kind: AuthKind::Inherit,
+                ..Auth::default()
+            },
+            pre_script: String::new(),
+            post_script: String::new(),
+        }
+    }
+}
+
+impl Scope {
+    pub fn is_empty(&self) -> bool {
+        *self == Scope::default()
+    }
+}
+
+/// What the scopes above a request give it, the nearest winning.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Inherited {
+    pub vars: HashMap<String, String>,
+    pub headers: Vec<Pair>,
+    pub auth: Option<Auth>,
+    /// The scripts, the collection's first.
+    pub pre_scripts: Vec<String>,
+    pub post_scripts: Vec<String>,
+}
+
+impl Inherited {
+    /// `scopes` goes from the collection down to the folder of the request.
+    pub fn of(scopes: &[&Scope]) -> Inherited {
+        let mut out = Inherited::default();
+        for scope in scopes {
+            for v in scope
+                .vars
+                .iter()
+                .filter(|v| v.enabled && !v.key.trim().is_empty())
+            {
+                out.vars.insert(v.key.trim().to_string(), v.value.clone());
+            }
+            for h in scope
+                .headers
+                .iter()
+                .filter(|h| h.enabled && !h.key.trim().is_empty())
+            {
+                // A nearer scope sets a header again: it replaces the one above.
+                out.headers
+                    .retain(|o| !o.key.trim().eq_ignore_ascii_case(h.key.trim()));
+                out.headers.push(h.clone());
+            }
+            if scope.auth.kind != AuthKind::Inherit {
+                out.auth = Some(scope.auth.clone());
+            }
+            if !scope.pre_script.trim().is_empty() {
+                out.pre_scripts.push(scope.pre_script.clone());
+            }
+            if !scope.post_script.trim().is_empty() {
+                out.post_scripts.push(scope.post_script.clone());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -421,9 +661,120 @@ pub struct Collection {
     pub id: u64,
     pub name: String,
     pub items: Vec<Item>,
+    #[serde(skip_serializing_if = "Scope::is_empty")]
+    pub scope: Scope,
+    /// The OpenAPI description the collection was made from.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 impl Collection {
+    /// The requests to run, in order, each with the folders it is in
+    /// (`Shop / Admin`): all of them, or those of a folder or one request.
+    pub fn steps(&self, target: Option<u64>) -> Vec<(String, Request)> {
+        fn walk(
+            items: &[Item],
+            path: &str,
+            all: bool,
+            target: u64,
+            out: &mut Vec<(String, Request)>,
+        ) {
+            for item in items {
+                match item {
+                    Item::Request(r) if all || r.id == target => {
+                        out.push((path.to_string(), r.clone()))
+                    }
+                    Item::Request(_) => {}
+                    Item::Folder(f) => {
+                        let here = if path.is_empty() {
+                            f.name.clone()
+                        } else {
+                            format!("{path} / {}", f.name)
+                        };
+                        walk(&f.items, &here, all || f.id == target, target, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &self.items,
+            "",
+            target.is_none(),
+            target.unwrap_or(0),
+            &mut out,
+        );
+        out
+    }
+
+    /// The scopes from the collection down to what holds `id` (a request, or
+    /// a folder, which is then the last), the collection's first.
+    pub fn scopes_to(&self, id: u64) -> Vec<&Scope> {
+        fn walk<'a>(items: &'a [Item], id: u64, path: &mut Vec<&'a Scope>) -> bool {
+            for item in items {
+                match item {
+                    Item::Request(r) if r.id == id => return true,
+                    Item::Folder(f) => {
+                        path.push(&f.scope);
+                        if f.id == id || walk(&f.items, id, path) {
+                            return true;
+                        }
+                        path.pop();
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        let mut path = vec![&self.scope];
+        if id != 0 {
+            walk(&self.items, id, &mut path);
+        }
+        path
+    }
+
+    /// What a request or a folder gets from above.
+    pub fn inherited(&self, id: u64) -> Inherited {
+        Inherited::of(&self.scopes_to(id))
+    }
+
+    /// The scope of a folder (id 0: the collection's).
+    pub fn scope_mut(&mut self, id: u64) -> Option<&mut Scope> {
+        fn find(items: &mut [Item], id: u64) -> Option<&mut Scope> {
+            for item in items {
+                if let Item::Folder(f) = item {
+                    if f.id == id {
+                        return Some(&mut f.scope);
+                    }
+                    if let Some(found) = find(&mut f.items, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        if id == 0 {
+            Some(&mut self.scope)
+        } else {
+            find(&mut self.items, id)
+        }
+    }
+
+    /// The scope of a folder (id 0: the collection's).
+    pub fn scope(&self, id: u64) -> Option<&Scope> {
+        if id == 0 {
+            return Some(&self.scope);
+        }
+        fn find(items: &[Item], id: u64) -> Option<&Scope> {
+            items.iter().find_map(|item| match item {
+                Item::Folder(f) if f.id == id => Some(&f.scope),
+                Item::Folder(f) => find(&f.items, id),
+                _ => None,
+            })
+        }
+        find(&self.items, id)
+    }
+
     /// The request with this id, wherever it is.
     pub fn request(&self, id: u64) -> Option<&Request> {
         fn find(items: &[Item], id: u64) -> Option<&Request> {
@@ -658,6 +1009,29 @@ pub struct Resolved {
     pub settings: Settings,
     /// Variables the text asks for that nobody defined.
     pub missing: Vec<String>,
+    /// What is done once the request is known (a signature) or the server
+    /// has asked (a challenge).
+    pub post_auth: PostAuth,
+    /// Why a part of the sign-in could not be made.
+    pub errors: Vec<String>,
+}
+
+/// The sign-ins that need the finished request or an answer of the server.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum PostAuth {
+    #[default]
+    None,
+    Digest {
+        username: String,
+        password: String,
+    },
+    Aws {
+        access_key: String,
+        secret_key: String,
+        session_token: String,
+        region: String,
+        service: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -672,7 +1046,7 @@ pub enum ResolvedBody {
 }
 
 /// A random 64-bit number (the standard library's per-hasher random keys).
-fn random_u64() -> u64 {
+pub fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     std::collections::hash_map::RandomState::new()
         .build_hasher()
@@ -854,21 +1228,54 @@ impl Request {
             note(h.key.trim());
             note(&h.value);
         }
-        match self.auth.kind {
-            AuthKind::None => {}
-            AuthKind::Bearer => note(self.auth.token.trim()),
-            AuthKind::Basic => {
-                note(&self.auth.username);
-                note(&self.auth.password);
+        let a = &self.auth;
+        match a.kind {
+            AuthKind::None | AuthKind::Inherit => {}
+            AuthKind::Bearer => note(a.token.trim()),
+            AuthKind::Basic | AuthKind::Digest => {
+                note(&a.username);
+                note(&a.password);
             }
             AuthKind::ApiKey => {
-                note(self.auth.key_name.trim());
-                note(&self.auth.key_value);
+                note(a.key_name.trim());
+                note(&a.key_value);
+            }
+            AuthKind::OAuth2 => {
+                for text in [
+                    &a.token_url,
+                    &a.auth_url,
+                    &a.client_id,
+                    &a.client_secret,
+                    &a.scope,
+                    &a.username,
+                    &a.password,
+                ] {
+                    note(text.trim());
+                }
+            }
+            AuthKind::AwsSigV4 => {
+                for text in [
+                    &a.access_key,
+                    &a.secret_key,
+                    &a.session_token,
+                    &a.region,
+                    &a.service,
+                ] {
+                    note(text.trim());
+                }
+            }
+            AuthKind::Jwt => {
+                note(&a.jwt_secret);
+                note(&a.jwt_payload);
             }
         }
         match self.body.kind {
             BodyKind::None => {}
             BodyKind::Json | BodyKind::Text => note(&self.body.text),
+            BodyKind::GraphQl => {
+                note(&self.body.text);
+                note(&self.body.variables);
+            }
             BodyKind::Form | BodyKind::Multipart => {
                 for f in self
                     .body
@@ -902,8 +1309,10 @@ impl Request {
             .map(|h| (sub(h.key.trim()), sub(&h.value)))
             .collect();
         // The sign-in, unless a header already says it.
+        let mut post_auth = PostAuth::None;
+        let mut errors = Vec::new();
         match self.auth.kind {
-            AuthKind::None => {}
+            AuthKind::None | AuthKind::Inherit | AuthKind::OAuth2 => {}
             AuthKind::Bearer => {
                 let token = sub(self.auth.token.trim());
                 if !token.is_empty() && !has_header(&headers, "Authorization") {
@@ -932,6 +1341,32 @@ impl Request {
                     }
                 }
             }
+            AuthKind::Digest => {
+                post_auth = PostAuth::Digest {
+                    username: sub(&self.auth.username),
+                    password: sub(&self.auth.password),
+                };
+            }
+            AuthKind::AwsSigV4 => {
+                post_auth = PostAuth::Aws {
+                    access_key: sub(self.auth.access_key.trim()),
+                    secret_key: sub(self.auth.secret_key.trim()),
+                    session_token: sub(self.auth.session_token.trim()),
+                    region: sub(self.auth.region.trim()),
+                    service: sub(self.auth.service.trim()),
+                };
+            }
+            AuthKind::Jwt => {
+                let (secret, payload) = (sub(&self.auth.jwt_secret), sub(&self.auth.jwt_payload));
+                match super::auth::jwt(&self.auth.jwt_alg, &secret, &payload) {
+                    Ok(token) => {
+                        if !has_header(&headers, "Authorization") {
+                            headers.push(("Authorization".into(), format!("Bearer {token}")));
+                        }
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
         }
         // No scheme: it is a local address, most of the time.
         if !url.is_empty() && !url.contains("://") && !url.starts_with("{{") {
@@ -948,6 +1383,28 @@ impl Request {
                 ResolvedBody::Bytes(sub(&self.body.text).into_bytes()),
                 Some("text/plain; charset=utf-8"),
             ),
+            BodyKind::GraphQl => {
+                let variables = sub(&self.body.variables);
+                let mut object = serde_json::Map::new();
+                object.insert(
+                    "query".into(),
+                    serde_json::Value::String(sub(&self.body.text)),
+                );
+                if !variables.trim().is_empty() {
+                    match serde_json::from_str::<serde_json::Value>(&variables) {
+                        Ok(value) => {
+                            object.insert("variables".into(), value);
+                        }
+                        Err(e) => {
+                            errors.push(t!("api.err_graphql_variables", error = e).to_string())
+                        }
+                    }
+                }
+                (
+                    ResolvedBody::Bytes(serde_json::Value::Object(object).to_string().into_bytes()),
+                    Some("application/json"),
+                )
+            }
             BodyKind::Form => {
                 let fields: Vec<String> = self
                     .body
@@ -1005,6 +1462,8 @@ impl Request {
             body,
             settings: self.settings,
             missing,
+            post_auth,
+            errors,
         }
     }
 }
@@ -1245,10 +1704,13 @@ mod tests {
                             id: 5,
                             name: "deep".into(),
                             items: vec![request(6, "x")],
+                            ..Folder::default()
                         }),
                     ],
+                    ..Folder::default()
                 }),
             ],
+            ..Collection::default()
         };
         assert_eq!(c.count(), 3);
         assert_eq!(c.max_id(), 6);

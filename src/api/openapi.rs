@@ -5,7 +5,8 @@
 use serde_json::Value;
 
 use super::model::{
-    Auth, AuthKind, Body, BodyKind, Collection, Folder, Item, Method, Pair, Request, Variable,
+    Auth, AuthKind, Body, BodyKind, Collection, Example, Folder, Item, Method, Pair, Request,
+    Variable,
 };
 use super::postman::Imported;
 
@@ -289,6 +290,71 @@ pub fn import_if_openapi(text: &str) -> Option<Result<Imported, String>> {
     is_openapi_value(&root).then(|| import_value(root))
 }
 
+/// The answers an operation describes, as examples: the successful ones
+/// first.
+fn examples_of(root: &Value, responses: &Value) -> Vec<Example> {
+    let mut found: Vec<(String, Example)> = Vec::new();
+    for (code, response) in responses.as_object().into_iter().flatten() {
+        let Ok(status) = code.parse::<u16>() else {
+            continue;
+        };
+        let response = resolve(root, response);
+        // OpenAPI 3 has `content`; Swagger 2 has the schema in the answer.
+        let (mime, media) = match response["content"].as_object() {
+            Some(content) => match content
+                .iter()
+                .find(|(k, _)| k.contains("json"))
+                .or_else(|| content.iter().next())
+            {
+                Some((k, v)) => (k.clone(), v.clone()),
+                None => ("".to_string(), Value::Null),
+            },
+            None if response["schema"].is_object() => (
+                "application/json".to_string(),
+                serde_json::json!({"schema": response["schema"], "example": response["examples"]["application/json"]}),
+            ),
+            None => ("".to_string(), Value::Null),
+        };
+        let body = if media.is_null() {
+            String::new()
+        } else {
+            let sample = if !media["example"].is_null() {
+                media["example"].clone()
+            } else {
+                example(root, &media["schema"], 0)
+            };
+            match sample {
+                Value::String(s) if !mime.contains("json") => s,
+                other => serde_json::to_string_pretty(&other).unwrap_or_default(),
+            }
+        };
+        found.push((
+            code.clone(),
+            Example {
+                name: response["description"]
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| code.clone()),
+                status,
+                headers: if mime.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![("Content-Type".to_string(), mime)]
+                },
+                body,
+                time: String::new(),
+            },
+        ));
+    }
+    // The first example is what a mock server says: a success if there is one.
+    found.sort_by_key(|(code, _)| {
+        let n: u16 = code.parse().unwrap_or(999);
+        (!(200..300).contains(&n), n)
+    });
+    found.into_iter().map(|(_, e)| e).collect()
+}
+
 fn import_value(root: Value) -> Result<Imported, String> {
     let paths = root["paths"]
         .as_object()
@@ -427,6 +493,9 @@ fn import_value(root: Value) -> Result<Imported, String> {
                     warnings.push(text.to_string());
                 }
             }
+            request.examples = examples_of(&root, &operation["responses"]);
+            request.sync_key = format!("{} {}", method.as_str(), path);
+            request.sync_base = Some(Box::new(request.clone()));
             let tag = operation["tags"]
                 .as_array()
                 .and_then(|t| t.first())
@@ -438,6 +507,7 @@ fn import_value(root: Value) -> Result<Imported, String> {
                         id: 0,
                         name: tag.to_string(),
                         items: vec![Item::Request(request)],
+                        ..Folder::default()
                     }),
                 },
                 None => top.push(Item::Request(request)),
@@ -452,10 +522,218 @@ fn import_value(root: Value) -> Result<Imported, String> {
             id: 0,
             name: title.to_string(),
             items,
+            ..Collection::default()
         },
         variables,
         warnings,
+        ..Imported::default()
     })
+}
+
+/// The schema a sample of JSON follows.
+fn schema_of(value: &Value) -> Value {
+    match value {
+        Value::Null => serde_json::json!({"nullable": true}),
+        Value::Bool(_) => serde_json::json!({"type": "boolean"}),
+        Value::Number(n) if n.is_i64() || n.is_u64() => serde_json::json!({"type": "integer"}),
+        Value::Number(_) => serde_json::json!({"type": "number"}),
+        Value::String(_) => serde_json::json!({"type": "string"}),
+        Value::Array(items) => match items.first() {
+            Some(first) => serde_json::json!({"type": "array", "items": schema_of(first)}),
+            None => serde_json::json!({"type": "array", "items": {}}),
+        },
+        Value::Object(fields) => {
+            let props: serde_json::Map<String, Value> = fields
+                .iter()
+                .map(|(k, v)| (k.clone(), schema_of(v)))
+                .collect();
+            serde_json::json!({"type": "object", "properties": props})
+        }
+    }
+}
+
+/// A collection as an OpenAPI 3.0 description (JSON): a path and an
+/// operation for each request, its answers from its examples.
+pub fn export(collection: &Collection) -> String {
+    fn walk<'a>(
+        items: &'a [Item],
+        folder: Option<&'a str>,
+        out: &mut Vec<(Option<&'a str>, &'a Request)>,
+    ) {
+        for item in items {
+            match item {
+                Item::Request(r) => out.push((folder, r)),
+                Item::Folder(f) => walk(&f.items, Some(&f.name), out),
+            }
+        }
+    }
+    let mut all = Vec::new();
+    walk(&collection.items, None, &mut all);
+    // The server: what the addresses start with in common (a variable, a host).
+    let origin_of = |url: &str| -> String {
+        let url = url.trim();
+        if let Some(rest) = url.strip_prefix("{{") {
+            if let Some(end) = rest.find("}}") {
+                return format!("{{{{{}}}}}", &rest[..end]);
+            }
+        }
+        match url.find("://") {
+            Some(i) => {
+                let after = &url[i + 3..];
+                let end = after.find('/').unwrap_or(after.len());
+                url[..i + 3 + end].to_string()
+            }
+            None => String::new(),
+        }
+    };
+    let server = all
+        .first()
+        .map(|(_, r)| origin_of(&r.url))
+        .unwrap_or_default();
+    let mut paths = serde_json::Map::new();
+    for (folder, r) in all {
+        let mut path = crate::api::mock::path_of(&r.url);
+        // `{{id}}` and `:id` are path parameters.
+        let mut names = Vec::new();
+        let converted: Vec<String> = path
+            .split('/')
+            .map(|segment| {
+                let name = segment
+                    .strip_prefix("{{")
+                    .and_then(|s| s.strip_suffix("}}"))
+                    .or_else(|| segment.strip_prefix(':'))
+                    .or_else(|| segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')));
+                match name {
+                    Some(n) => {
+                        names.push(n.to_string());
+                        format!("{{{n}}}")
+                    }
+                    None => segment.to_string(),
+                }
+            })
+            .collect();
+        path = converted.join("/");
+        if path.is_empty() {
+            path = "/".into();
+        }
+        let mut parameters: Vec<Value> = names
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "in": "path", "required": true, "schema": {"type": "string"}}))
+            .collect();
+        for p in r.params.iter().filter(|p| p.enabled && !p.key.is_empty()) {
+            parameters.push(serde_json::json!({"name": p.key, "in": "query", "schema": {"type": "string"}, "example": p.value}));
+        }
+        for h in r.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
+            if matches!(
+                h.key.to_ascii_lowercase().as_str(),
+                "content-type" | "accept" | "authorization"
+            ) {
+                continue;
+            }
+            parameters.push(serde_json::json!({"name": h.key, "in": "header", "schema": {"type": "string"}, "example": h.value}));
+        }
+        let mut operation = serde_json::Map::new();
+        operation.insert("summary".into(), Value::String(r.title()));
+        if let Some(f) = folder {
+            operation.insert("tags".into(), serde_json::json!([f]));
+        }
+        if !parameters.is_empty() {
+            operation.insert("parameters".into(), Value::Array(parameters));
+        }
+        match r.body.kind {
+            BodyKind::Json => {
+                let sample: Value = serde_json::from_str(&r.body.text).unwrap_or(Value::Null);
+                operation.insert(
+                    "requestBody".into(),
+                    serde_json::json!({"content": {"application/json": {"schema": schema_of(&sample), "example": sample}}}),
+                );
+            }
+            BodyKind::Form => {
+                let props: serde_json::Map<String, Value> = r
+                    .body
+                    .form
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| {
+                        (
+                            p.key.clone(),
+                            serde_json::json!({"type": "string", "example": p.value}),
+                        )
+                    })
+                    .collect();
+                operation.insert(
+                    "requestBody".into(),
+                    serde_json::json!({"content": {"application/x-www-form-urlencoded": {"schema": {"type": "object", "properties": props}}}}),
+                );
+            }
+            BodyKind::Multipart => {
+                let props: serde_json::Map<String, Value> = r
+                    .body
+                    .form
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| {
+                        let schema = if p.value.starts_with('@') {
+                            serde_json::json!({"type": "string", "format": "binary"})
+                        } else {
+                            serde_json::json!({"type": "string"})
+                        };
+                        (p.key.clone(), schema)
+                    })
+                    .collect();
+                operation.insert(
+                    "requestBody".into(),
+                    serde_json::json!({"content": {"multipart/form-data": {"schema": {"type": "object", "properties": props}}}}),
+                );
+            }
+            _ => {}
+        }
+        let mut responses = serde_json::Map::new();
+        for e in &r.examples {
+            let mime = e
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.split(';').next().unwrap_or(v).trim().to_string())
+                .unwrap_or_default();
+            let mut response = serde_json::Map::new();
+            response.insert("description".into(), Value::String(e.name.clone()));
+            if !mime.is_empty() && !e.body.is_empty() {
+                let content = match serde_json::from_str::<Value>(&e.body) {
+                    Ok(v) if mime.contains("json") => {
+                        serde_json::json!({"schema": schema_of(&v), "example": v})
+                    }
+                    _ => serde_json::json!({"schema": {"type": "string"}, "example": e.body}),
+                };
+                response.insert("content".into(), serde_json::json!({ mime: content }));
+            }
+            responses
+                .entry(e.status.to_string())
+                .or_insert(Value::Object(response));
+        }
+        if responses.is_empty() {
+            responses.insert("200".into(), serde_json::json!({"description": "OK"}));
+        }
+        operation.insert("responses".into(), Value::Object(responses));
+        let entry = paths
+            .entry(path)
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Value::Object(item) = entry {
+            item.insert(
+                r.method.as_str().to_ascii_lowercase(),
+                Value::Object(operation),
+            );
+        }
+    }
+    let mut root = serde_json::json!({
+        "openapi": "3.0.3",
+        "info": {"title": collection.name, "version": "1.0.0"},
+        "paths": paths,
+    });
+    if !server.is_empty() {
+        root["servers"] = serde_json::json!([{"url": server}]);
+    }
+    serde_json::to_string_pretty(&root).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -634,5 +912,59 @@ paths:
             0,
         );
         assert!(value.to_string().len() < 2000);
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn a_collection_is_written_as_a_description_and_read_back() {
+        let mut list = Request::new("List pets");
+        list.method = Method::Get;
+        list.url = "https://pets.test/v1/pets/{{id}}?limit=2".into();
+        list.params.push(Pair::new("limit", "2"));
+        list.examples.push(Example {
+            name: "ok".into(),
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"id": 1, "name": "rex", "tags": ["a"]}"#.into(),
+            time: String::new(),
+        });
+        let mut add = Request::new("Add pet");
+        add.method = Method::Post;
+        add.url = "https://pets.test/v1/pets".into();
+        add.body = Body {
+            kind: BodyKind::Json,
+            text: r#"{"name": "rex", "age": 3}"#.into(),
+            ..Body::default()
+        };
+        let collection = Collection {
+            name: "Pets".into(),
+            items: vec![Item::Request(list), Item::Request(add)],
+            ..Collection::default()
+        };
+        let text = export(&collection);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["openapi"], "3.0.3");
+        assert_eq!(value["servers"][0]["url"], "https://pets.test");
+        let get = &value["paths"]["/v1/pets/{id}"]["get"];
+        assert_eq!(get["parameters"][0]["in"], "path");
+        assert_eq!(get["parameters"][1]["name"], "limit");
+        assert_eq!(
+            get["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["id"]
+                ["type"],
+            "integer"
+        );
+        let post = &value["paths"]["/v1/pets"]["post"];
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["properties"]["age"]
+                ["type"],
+            "integer"
+        );
+        // And our own reader takes it back.
+        let back = import(&text).unwrap();
+        assert_eq!(back.collection.count(), 2);
     }
 }

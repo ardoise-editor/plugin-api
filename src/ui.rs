@@ -4,8 +4,10 @@ use ardoise_plugin::ui::*;
 
 use crate::api::http::{self, Class};
 use crate::api::model::{
-    AuthKind, BodyKind, CheckOp, CheckSource, Collection, ExtractSource, Item, Method, Pair,
+    Auth, AuthKind, BodyKind, CheckOp, CheckSource, Collection, ExtractSource, Item, Method,
+    OAuthFlow, Pair,
 };
+use crate::api::{codegen, diff, socket};
 use crate::state::{Api, Dialog, NameFor, ReqSection, ReqTab, RespSection, Side};
 
 /// The labels of the kinds of body, in order.
@@ -20,6 +22,7 @@ pub fn body_kinds() -> Vec<(BodyKind, String)> {
                 BodyKind::Form => t!("api.body_form"),
                 BodyKind::Multipart => t!("api.body_multipart"),
                 BodyKind::File => t!("api.body_file"),
+                BodyKind::GraphQl => t!("api.body_graphql"),
             };
             (*k, label.to_string())
         })
@@ -35,6 +38,11 @@ pub fn auth_kinds() -> Vec<(AuthKind, String)> {
                 AuthKind::Bearer => t!("api.auth_bearer"),
                 AuthKind::Basic => t!("api.auth_basic"),
                 AuthKind::ApiKey => t!("api.auth_key"),
+                AuthKind::Inherit => t!("api.auth_inherit"),
+                AuthKind::OAuth2 => t!("api.auth_oauth2"),
+                AuthKind::Digest => t!("api.auth_digest"),
+                AuthKind::AwsSigV4 => t!("api.auth_aws"),
+                AuthKind::Jwt => t!("api.auth_jwt"),
             };
             (*k, label.to_string())
         })
@@ -112,18 +120,33 @@ fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
     if !request {
         items.push(MenuItem::new(t!("api.new_request"), "new_in"));
         items.push(MenuItem::new(t!("api.new_folder"), "new_folder"));
+        items.push(MenuItem::new(t!("api.scope_title"), "scope"));
+        if api.running.is_none() {
+            items.push(MenuItem::new(t!("api.run_folder"), "run_setup"));
+        }
     }
     items.push(MenuItem::new(t!("api.rename"), "rename"));
     if request {
         items.push(MenuItem::new(t!("api.open"), "open_picked"));
         items.push(MenuItem::new(t!("api.duplicate"), "duplicate"));
         items.push(MenuItem::new(t!("api.copy_curl"), "copy_curl_of"));
+        if api.running.is_none() {
+            items.push(MenuItem::new(t!("api.run_request"), "run_request"));
+        }
     }
     if id == 0 {
         if api.running.is_some() {
             items.push(MenuItem::new(t!("api.run_stop"), "cancel_run"));
         } else {
             items.push(MenuItem::new(t!("api.run_collection"), "run"));
+        }
+        if api.mocks.contains_key(&collection.id) {
+            items.push(MenuItem::new(t!("api.mock_stop"), "mock_toggle"));
+        } else {
+            items.push(MenuItem::new(t!("api.mock_start"), "mock_toggle"));
+        }
+        if !collection.source.is_empty() {
+            items.push(MenuItem::new(t!("api.resync"), "resync"));
         }
         items.push(MenuItem::new(t!("api.export"), "export"));
     }
@@ -152,11 +175,13 @@ pub fn panel(api: &Api) -> Node {
             ghost(t!("api.new_collection"), "new_collection").icon("folder-plus"),
             ghost(t!("api.import"), "import").icon("download"),
             ghost(t!("api.import_curl"), "import_curl").icon("terminal"),
+            ghost(t!("api.import_bruno"), "import_bruno").icon("folder-open"),
         ])
         .spacing(4.0),
         row([
             select("env", env_names, Some(active)),
             ghost(t!("api.environments"), "envs").icon("sliders-horizontal"),
+            ghost(t!("api.cookies"), "cookies").icon("cookie"),
         ])
         .spacing(4.0),
         row([
@@ -295,7 +320,415 @@ fn dialog_view(api: &Api, dialog: &Dialog) -> Node {
         ])
         .spacing(8.0),
         Dialog::Environments => environments(api),
+        Dialog::RunSetup { collection, target } => run_setup(api, *collection, *target),
+        Dialog::RunResults(_) => run_results(api),
+        Dialog::Scope {
+            collection,
+            id,
+            section,
+        } => scope_view(api, *collection, *id, *section),
+        Dialog::Cookies => cookies_view(api),
+        Dialog::Export { collection } => export_view(api, *collection),
     }
+}
+
+fn run_setup(api: &Api, collection: u64, target: u64) -> Node {
+    let setup = &api.run_setup;
+    let name = api
+        .collection(collection)
+        .map(|c| {
+            if target == 0 {
+                c.name.clone()
+            } else {
+                crate::state::folder_of(c, target)
+                    .map(|f| f.name.clone())
+                    .or_else(|| c.request(target).map(|r| r.title()))
+                    .unwrap_or_default()
+            }
+        })
+        .unwrap_or_default();
+    let mut rows = vec![
+        text(t!("api.run_setup_title", name = name.as_str()).to_string()).style(TextStyle::Heading),
+        muted(t!("api.run_data_hint")),
+        row([
+            button(t!("api.run_data_pick"), "run_data_pick"),
+            text(if setup.data_path.is_empty() {
+                t!("api.run_data_none").to_string()
+            } else {
+                format!("{} ({})", setup.data_path, setup.rows.len())
+            })
+            .style(TextStyle::Mono),
+            ghost("×", "run_data_clear").enabled(!setup.data_path.is_empty()),
+        ])
+        .spacing(8.0),
+        row([
+            text(t!("api.run_delay")),
+            input("run_delay", setup.delay_ms.to_string(), "0"),
+            muted("ms"),
+        ])
+        .spacing(8.0),
+        checkbox("run_bail", t!("api.run_bail"), setup.stop_on_failure),
+    ];
+    if let Some(e) = &setup.error {
+        rows.push(text(e.clone()).style(TextStyle::Error));
+    }
+    rows.push(
+        row([
+            ghost(t!("api.cancel"), "dialog_cancel"),
+            button(t!("api.run_go"), "run_go").button_style(ButtonStyle::Primary),
+        ])
+        .spacing(8.0),
+    );
+    column(rows).spacing(8.0)
+}
+
+fn run_results(api: &Api) -> Node {
+    let Some((name, report)) = &api.last_run else {
+        return column([button(t!("api.ok"), "dialog_cancel")]);
+    };
+    let mut lines = crate::api::runner::lines(report, name);
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    column([
+        text(t!("api.run_report").to_string()).style(TextStyle::Heading),
+        scroll(column(
+            lines.into_iter().map(|l| text(l).style(TextStyle::Mono)),
+        )),
+        row([
+            ghost(t!("api.run_export_junit"), "run_junit"),
+            ghost(t!("api.run_export_json"), "run_json"),
+            fill(),
+            button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary),
+        ])
+        .spacing(8.0),
+    ])
+    .spacing(8.0)
+}
+
+fn scope_view(api: &Api, collection: u64, id: u64, section: crate::state::ScopeSection) -> Node {
+    use crate::state::ScopeSection as S;
+    let Some(col) = api.collection(collection) else {
+        return button(t!("api.ok"), "dialog_cancel");
+    };
+    let name = if id == 0 {
+        col.name.clone()
+    } else {
+        crate::state::folder_of(col, id)
+            .map(|f| f.name.clone())
+            .unwrap_or_default()
+    };
+    let scope = col.scope(id).cloned().unwrap_or_default();
+    let tab = |label: String, s: S, key: &str| {
+        button(label, format!("scope_sec:{key}")).button_style(if s == section {
+            ButtonStyle::Outline
+        } else {
+            ButtonStyle::Ghost
+        })
+    };
+    let mut rows = vec![
+        text(t!("api.scope_heading", name = name.as_str()).to_string()).style(TextStyle::Heading),
+        muted(t!("api.scope_hint")),
+        row([
+            tab(
+                format!("{} ({})", t!("api.variables"), scope.vars.len()),
+                S::Variables,
+                "vars",
+            ),
+            tab(
+                format!("{} ({})", t!("api.headers"), scope.headers.len()),
+                S::Headers,
+                "headers",
+            ),
+            tab(t!("api.auth").to_string(), S::Auth, "auth"),
+            tab(t!("api.script").to_string(), S::Scripts, "scripts"),
+        ])
+        .spacing(4.0),
+    ];
+    match section {
+        S::Variables => rows.push(scope_table("svars", &scope.vars)),
+        S::Headers => rows.push(scope_table("sheaders", &scope.headers)),
+        S::Auth => {
+            let kinds = auth_kinds();
+            let current = kinds
+                .iter()
+                .find(|(k, _)| *k == scope.auth.kind)
+                .map(|(_, l)| l.clone());
+            rows.push(select(
+                "sau:kind",
+                kinds.into_iter().map(|(_, l)| l),
+                current,
+            ));
+            rows.extend(auth_fields(
+                "sau",
+                &scope.auth,
+                "soauth_get",
+                "soauth_forget",
+            ));
+        }
+        S::Scripts => {
+            rows.push(text(t!("api.script_pre")).style(TextStyle::Bold));
+            rows.push(editor("spre", &scope.pre_script, "rust").height(140.0));
+            rows.push(text(t!("api.script_post")).style(TextStyle::Bold));
+            rows.push(editor("spost", &scope.post_script, "rust").height(140.0));
+            rows.push(muted(t!("api.script_hint")));
+        }
+    }
+    rows.push(button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary));
+    scroll(column(rows).spacing(8.0))
+}
+
+fn scope_table(name: &str, pairs: &[Pair]) -> Node {
+    let mut rows: Vec<Node> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            row([
+                checkbox(format!("son:{name}:{i}"), "", p.enabled),
+                input(format!("sk:{name}:{i}"), &p.key, t!("api.key")),
+                input(format!("sv:{name}:{i}"), &p.value, t!("api.value")),
+                ghost("×", format!("sdel:{name}:{i}")),
+            ])
+            .spacing(6.0)
+        })
+        .collect();
+    rows.push(ghost(
+        format!("+ {}", t!("api.add")),
+        format!("sadd:{name}"),
+    ));
+    column(rows).spacing(4.0)
+}
+
+fn cookies_view(api: &Api) -> Node {
+    let rows = http::cookie_rows();
+    let (host, name, value) = &api.new_cookie;
+    let mut body = vec![
+        text(t!("api.cookies").to_string()).style(TextStyle::Heading),
+        muted(t!("api.cookies_hint")),
+    ];
+    if rows.is_empty() {
+        body.push(muted(t!("api.no_cookies")));
+    }
+    for (i, c) in rows.iter().enumerate() {
+        body.push(
+            row([
+                text(format!("{} · {}", c.host, c.path)).style(TextStyle::Muted),
+                input(format!("cookie_val:{i}"), &c.value, c.name.clone()),
+                ghost("×", format!("cookie_del:{i}")),
+            ])
+            .spacing(6.0),
+        );
+    }
+    body.push(separator());
+    body.push(
+        row([
+            input("cookie_new_host", host, t!("api.cookie_host")),
+            input("cookie_new_name", name, t!("api.key")),
+            input("cookie_new_value", value, t!("api.value")),
+            button(t!("api.add"), "cookie_add")
+                .enabled(!host.trim().is_empty() && !name.trim().is_empty()),
+        ])
+        .spacing(6.0),
+    );
+    body.push(
+        row([
+            ghost(t!("api.cookies_clear"), "cookies_clear").enabled(!rows.is_empty()),
+            fill(),
+            button(t!("api.ok"), "dialog_cancel").button_style(ButtonStyle::Primary),
+        ])
+        .spacing(8.0),
+    );
+    scroll(column(body).spacing(6.0))
+}
+
+/// The formats a collection can be written in.
+pub const EXPORT_FORMATS: [&str; 3] = ["Postman", "OpenAPI", "HAR"];
+
+fn export_view(api: &Api, collection: u64) -> Node {
+    let _ = collection;
+    let current = if api.export_format.is_empty() {
+        EXPORT_FORMATS[0].to_string()
+    } else {
+        api.export_format.clone()
+    };
+    column([
+        text(t!("api.export").to_string()).style(TextStyle::Heading),
+        muted(t!("api.export_hint")),
+        select(
+            "export_format",
+            EXPORT_FORMATS.iter().map(|s| s.to_string()),
+            Some(current),
+        ),
+        row([
+            ghost(t!("api.cancel"), "dialog_cancel"),
+            button(t!("api.export"), "export_go").button_style(ButtonStyle::Primary),
+        ])
+        .spacing(8.0),
+    ])
+    .spacing(8.0)
+}
+
+fn flow_label(flow: OAuthFlow) -> String {
+    match flow {
+        OAuthFlow::ClientCredentials => t!("api.oauth_client_credentials"),
+        OAuthFlow::AuthorizationCode => t!("api.oauth_code"),
+        OAuthFlow::Password => t!("api.oauth_password"),
+    }
+    .to_string()
+}
+
+pub fn flows() -> Vec<(OAuthFlow, String)> {
+    OAuthFlow::ALL
+        .iter()
+        .map(|f| (*f, flow_label(*f)))
+        .collect()
+}
+
+/// The JWT algorithms offered.
+pub const JWT_ALGS: [&str; 3] = ["HS256", "HS384", "HS512"];
+
+/// The fields of the sign-in of a kind. Their ids start with `prefix:`; the
+/// buttons of OAuth 2.0 have the two actions given.
+pub fn auth_fields(prefix: &str, a: &Auth, get: &str, forget: &str) -> Vec<Node> {
+    let f = |name: &str, value: &str, hint: String| input(format!("{prefix}:{name}"), value, hint);
+    let mut rows = Vec::new();
+    match a.kind {
+        AuthKind::None => rows.push(muted(t!("api.auth_none_hint"))),
+        AuthKind::Inherit => rows.push(muted(t!("api.auth_inherit_hint"))),
+        AuthKind::Bearer => rows.push(f("token", &a.token, t!("api.token").to_string()).secret()),
+        AuthKind::Basic | AuthKind::Digest => {
+            rows.push(f("user", &a.username, t!("api.username").to_string()));
+            rows.push(f("pass", &a.password, t!("api.password").to_string()).secret());
+        }
+        AuthKind::ApiKey => {
+            rows.push(f("key_name", &a.key_name, t!("api.key_name").to_string()));
+            rows.push(f("key_value", &a.key_value, t!("api.key_value").to_string()).secret());
+            rows.push(checkbox(
+                format!("{prefix}:key_in_header"),
+                t!("api.key_in_header"),
+                a.key_in_header,
+            ));
+        }
+        AuthKind::OAuth2 => {
+            let all = flows();
+            let current = all
+                .iter()
+                .find(|(k, _)| *k == a.oauth_flow)
+                .map(|(_, l)| l.clone());
+            rows.push(select(
+                format!("{prefix}:flow"),
+                all.into_iter().map(|(_, l)| l),
+                current,
+            ));
+            if a.oauth_flow == OAuthFlow::AuthorizationCode {
+                rows.push(f(
+                    "auth_url",
+                    &a.auth_url,
+                    t!("api.oauth_auth_url").to_string(),
+                ));
+            }
+            rows.push(f(
+                "token_url",
+                &a.token_url,
+                t!("api.oauth_token_url").to_string(),
+            ));
+            if a.oauth_flow == OAuthFlow::AuthorizationCode {
+                rows.push(f(
+                    "redirect",
+                    &a.redirect_uri,
+                    crate::api::auth::redirect_uri(a),
+                ));
+            }
+            rows.push(f(
+                "client_id",
+                &a.client_id,
+                t!("api.oauth_client_id").to_string(),
+            ));
+            rows.push(
+                f(
+                    "client_secret",
+                    &a.client_secret,
+                    t!("api.oauth_client_secret").to_string(),
+                )
+                .secret(),
+            );
+            rows.push(f("scope", &a.scope, t!("api.oauth_scope").to_string()));
+            if a.oauth_flow == OAuthFlow::Password {
+                rows.push(f("user", &a.username, t!("api.username").to_string()));
+                rows.push(f("pass", &a.password, t!("api.password").to_string()).secret());
+            }
+            let state = match crate::api::auth::token_state(a) {
+                Some(t) => match t.expires_at {
+                    Some(at) => t!(
+                        "api.oauth_token_until",
+                        time = crate::state::clock(at).as_str()
+                    )
+                    .to_string(),
+                    None => t!("api.oauth_token_ok").to_string(),
+                },
+                None => t!("api.oauth_token_none").to_string(),
+            };
+            rows.push(
+                row([
+                    button(t!("api.oauth_get"), get.to_string()),
+                    ghost(t!("api.oauth_forget"), forget.to_string()),
+                    muted(state),
+                ])
+                .spacing(8.0),
+            );
+        }
+        AuthKind::AwsSigV4 => {
+            rows.push(f(
+                "access_key",
+                &a.access_key,
+                t!("api.aws_access_key").to_string(),
+            ));
+            rows.push(
+                f(
+                    "secret_key",
+                    &a.secret_key,
+                    t!("api.aws_secret_key").to_string(),
+                )
+                .secret(),
+            );
+            rows.push(
+                f(
+                    "session_token",
+                    &a.session_token,
+                    t!("api.aws_session_token").to_string(),
+                )
+                .secret(),
+            );
+            rows.push(f("region", &a.region, "eu-west-1".to_string()));
+            rows.push(f("service", &a.service, "execute-api".to_string()));
+        }
+        AuthKind::Jwt => {
+            let current = if a.jwt_alg.is_empty() {
+                "HS256"
+            } else {
+                a.jwt_alg.as_str()
+            };
+            rows.push(select(
+                format!("{prefix}:jwt_alg"),
+                JWT_ALGS.iter().map(|s| s.to_string()),
+                Some(current.to_string()),
+            ));
+            rows.push(
+                f(
+                    "jwt_secret",
+                    &a.jwt_secret,
+                    t!("api.jwt_secret").to_string(),
+                )
+                .secret(),
+            );
+            rows.push(muted(t!("api.jwt_payload")));
+            rows.push(
+                editor(format!("{prefix}:jwt_payload"), &a.jwt_payload, "json").height(120.0),
+            );
+        }
+    }
+    rows.push(muted(t!("api.auth_variables")));
+    rows
 }
 
 fn environments(api: &Api) -> Node {
@@ -412,6 +845,27 @@ fn request_part(api: &Api, tab: &ReqTab) -> Node {
                         rows.push(button(t!("api.format"), "body_format").enabled(valid));
                     }
                 }
+                BodyKind::GraphQl => {
+                    rows.push(muted(t!("api.graphql_hint")));
+                    rows.push(editor("body", &r.body.text, "graphql").height(200.0));
+                    rows.push(text(t!("api.graphql_variables")).style(TextStyle::Bold));
+                    rows.push(editor("gql_vars", &r.body.variables, "json").height(100.0));
+                    let mut tools = vec![button(t!("api.graphql_schema"), "gql_schema")
+                        .enabled(!r.url.trim().is_empty() && !tab.sending)];
+                    if !tab.schema.is_empty() {
+                        tools.push(muted(t!("api.graphql_fields", n = tab.schema.len())));
+                    }
+                    rows.push(row(tools).spacing(8.0));
+                    if !tab.schema.is_empty() {
+                        rows.push(scroll(list(
+                            "gql_fields",
+                            tab.schema
+                                .iter()
+                                .enumerate()
+                                .map(|(i, e)| item(i.to_string(), e.label.clone())),
+                        )));
+                    }
+                }
                 BodyKind::Form => rows.push(table("form", &r.body.form)),
                 BodyKind::Multipart => {
                     rows.push(muted(t!("api.body_multipart_hint")));
@@ -438,28 +892,37 @@ fn request_part(api: &Api, tab: &ReqTab) -> Node {
                 kinds.into_iter().map(|(_, l)| l),
                 current,
             )];
-            let a = &r.auth;
-            match a.kind {
-                AuthKind::None => rows.push(muted(t!("api.auth_none_hint"))),
-                AuthKind::Bearer => {
-                    rows.push(input("auth_token", &a.token, t!("api.token")).secret())
-                }
-                AuthKind::Basic => {
-                    rows.push(input("auth_user", &a.username, t!("api.username")));
-                    rows.push(input("auth_pass", &a.password, t!("api.password")).secret());
-                }
-                AuthKind::ApiKey => {
-                    rows.push(input("auth_key_name", &a.key_name, t!("api.key_name")));
-                    rows.push(input("auth_key_value", &a.key_value, t!("api.key_value")).secret());
-                    rows.push(checkbox(
-                        "key_in_header",
-                        t!("api.key_in_header"),
-                        a.key_in_header,
-                    ));
-                }
-            }
-            rows.push(muted(t!("api.auth_variables")));
+            rows.extend(auth_fields("au", &r.auth, "oauth_get", "oauth_forget"));
             column(rows).spacing(6.0)
+        }
+        ReqSection::Scripts => column([
+            text(t!("api.script_pre")).style(TextStyle::Bold),
+            editor("pre_script", &r.pre_script, "rust").height(160.0),
+            text(t!("api.script_post")).style(TextStyle::Bold),
+            editor("post_script", &r.post_script, "rust").height(160.0),
+            muted(t!("api.script_hint")),
+        ])
+        .spacing(6.0),
+        ReqSection::Code => {
+            let current = tab
+                .code_language
+                .clone()
+                .unwrap_or_else(|| codegen::LANGUAGES[0].to_string());
+            let job = api.job_for(&tab.request, tab.origin);
+            let code = codegen::generate(&current, &job.request.resolve(&job.vars));
+            column([
+                row([
+                    select(
+                        "code_language",
+                        codegen::LANGUAGES.iter().map(|s| s.to_string()),
+                        Some(current),
+                    ),
+                    ghost(t!("api.copy"), "copy_code"),
+                ])
+                .spacing(8.0),
+                editor("code", &code, "").read_only().height(320.0),
+            ])
+            .spacing(6.0)
         }
         ReqSection::Settings => {
             let s = &r.settings;
@@ -522,8 +985,84 @@ fn request_part(api: &Api, tab: &ReqTab) -> Node {
     }
 }
 
+/// A connection of WebSocket: its log and the box to write in.
+fn socket_part(tab: &ReqTab) -> Option<Node> {
+    let session = tab.socket.as_ref()?;
+    let open = session.status() == socket::Status::Open;
+    let lines = session.lines();
+    let mut rows = vec![row([
+        text(if open {
+            t!("api.ws_open")
+        } else {
+            t!("api.ws_closed")
+        })
+        .style(if open {
+            TextStyle::Bold
+        } else {
+            TextStyle::Muted
+        }),
+        muted(t!("api.ws_messages", n = lines.len())),
+        ghost(t!("api.ws_disconnect"), "ws_close").enabled(open),
+        ghost(t!("api.ws_clear"), "ws_clear"),
+    ])
+    .spacing(8.0)];
+    rows.push(
+        row([
+            input("ws_message", &tab.message, t!("api.ws_message_hint")).on_submit("ws_send"),
+            button(t!("api.send"), "ws_send")
+                .button_style(ButtonStyle::Primary)
+                .enabled(open),
+        ])
+        .spacing(6.0),
+    );
+    let log: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            let arrow = if l.event {
+                "•"
+            } else if l.incoming {
+                "↓"
+            } else {
+                "↑"
+            };
+            format!("{:>6} ms {arrow} {}", l.at_ms, l.text)
+        })
+        .collect();
+    rows.push(
+        editor("ws_log", log.join("\n"), "")
+            .read_only()
+            .height(320.0),
+    );
+    Some(column(rows).spacing(6.0))
+}
+
+fn diff_node(patch: String) -> Node {
+    diff("resp_diff", patch)
+}
+
 fn response_part(tab: &ReqTab) -> Node {
+    if let Some(socket) = socket_part(tab) {
+        return socket;
+    }
     if tab.sending {
+        // A stream shows what came while it goes on.
+        if let Some(stream) = &tab.stream {
+            return column([
+                row([
+                    text(format!("{} {}", stream.status, stream.reason)).style(TextStyle::Bold),
+                    muted(t!(
+                        "api.stream_events",
+                        n = stream.events(),
+                        size = size(stream.body.len())
+                    )),
+                ])
+                .spacing(10.0),
+                editor("stream", stream.text(), "")
+                    .read_only()
+                    .height(360.0),
+            ])
+            .spacing(6.0);
+        }
         return muted(t!("api.sending"));
     }
     let mut rows = Vec::new();
@@ -584,6 +1123,22 @@ fn response_part(tab: &ReqTab) -> Node {
                 "cookies",
             ),
             section(tests_label, RespSection::Tests, "tests"),
+            section(t!("api.timing").to_string(), RespSection::Timing, "timing"),
+            section(
+                if view.logs.is_empty() {
+                    t!("api.console").to_string()
+                } else {
+                    format!("{} ({})", t!("api.console"), view.logs.len())
+                },
+                RespSection::Console,
+                "console",
+            ),
+            section(t!("api.diff").to_string(), RespSection::Diff, "diff"),
+            section(
+                format!("{} ({})", t!("api.examples"), tab.request.examples.len()),
+                RespSection::Examples,
+                "examples",
+            ),
         ])
         .spacing(4.0),
     );
@@ -645,6 +1200,122 @@ fn response_part(tab: &ReqTab) -> Node {
                     .map(|(i, c)| item(i.to_string(), c.name.clone()).detail(c.value.clone())),
             )));
         }
+        RespSection::Timing => {
+            let t = r.timing;
+            let mut line = |label: String, ms: String| {
+                rows.push(
+                    row([
+                        text(label).style(TextStyle::Bold),
+                        text(ms).style(TextStyle::Mono),
+                    ])
+                    .spacing(10.0),
+                )
+            };
+            line(
+                t!("api.timing_dns").to_string(),
+                t.dns.map_or("—".to_string(), |ms| format!("{ms} ms")),
+            );
+            line(
+                t!("api.timing_connect").to_string(),
+                format!("{} ms", t.connect),
+            );
+            line(t!("api.timing_wait").to_string(), format!("{} ms", t.wait));
+            line(
+                t!("api.timing_download").to_string(),
+                format!("{} ms", t.download),
+            );
+            line(t!("api.timing_total").to_string(), format!("{} ms", r.ms));
+            rows.push(text(t!("api.redirects_title")).style(TextStyle::Bold));
+            if r.chain.is_empty() {
+                rows.push(muted(t!("api.redirects_none")));
+            }
+            for hop in &r.chain {
+                rows.push(
+                    text(format!("{} {} → {}", hop.status, hop.url, hop.location))
+                        .style(TextStyle::Mono),
+                );
+            }
+            if !r.url.is_empty() {
+                rows.push(muted(t!("api.final_url", url = r.url.as_str())));
+            }
+        }
+        RespSection::Console => {
+            if view.logs.is_empty() {
+                rows.push(muted(t!("api.console_none")));
+            }
+            for l in &view.logs {
+                rows.push(text(l.clone()).style(TextStyle::Mono));
+            }
+        }
+        RespSection::Diff => {
+            // What the answer is compared with: the one before, or an example.
+            let mut options: Vec<String> = Vec::new();
+            if tab.previous.is_some() {
+                options.push(t!("api.diff_previous").to_string());
+            }
+            options.extend(tab.request.examples.iter().map(|e| e.name.clone()));
+            if options.is_empty() {
+                rows.push(muted(t!("api.diff_none")));
+            } else {
+                let current = tab
+                    .compare
+                    .clone()
+                    .filter(|c| options.contains(c))
+                    .unwrap_or_else(|| options[0].clone());
+                rows.push(select("diff_with", options.clone(), Some(current.clone())));
+                let before = if Some(&current) == options.first().filter(|_| tab.previous.is_some())
+                {
+                    tab.previous.as_ref().map(|p| p.body.clone())
+                } else {
+                    tab.request
+                        .examples
+                        .iter()
+                        .find(|e| e.name == current)
+                        .map(|e| e.body.clone())
+                };
+                let pretty = |t: &str| {
+                    serde_json::from_str::<serde_json::Value>(t)
+                        .ok()
+                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                        .unwrap_or_else(|| t.to_string())
+                };
+                if let Some(before) = before {
+                    let (before, after) = (pretty(&before), pretty(&view.text()));
+                    let patch = diff::unified(&before, &after, &current, &t!("api.diff_now"));
+                    if patch.is_empty() {
+                        rows.push(muted(t!("api.diff_same")));
+                    } else {
+                        let (added, removed) = diff::counts(&before, &after);
+                        rows.push(muted(t!(
+                            "api.diff_counts",
+                            added = added,
+                            removed = removed
+                        )));
+                        rows.push(self::diff_node(patch));
+                    }
+                }
+            }
+        }
+        RespSection::Examples => {
+            rows.push(
+                row([
+                    button(t!("api.example_save"), "example_save"),
+                    muted(t!("api.example_hint")),
+                ])
+                .spacing(8.0),
+            );
+            for (i, e) in tab.request.examples.iter().enumerate() {
+                rows.push(
+                    row([
+                        text(format!("{} · {}", e.status, e.name)).style(TextStyle::Bold),
+                        muted(size(e.body.len())),
+                        ghost(t!("api.example_compare"), format!("example_diff:{i}")),
+                        ghost("×", format!("example_del:{i}")),
+                    ])
+                    .spacing(8.0),
+                );
+            }
+        }
         RespSection::Tests => {
             if view.outcomes.is_empty() {
                 rows.push(muted(t!("api.tests_none")));
@@ -694,7 +1365,8 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
             .button_style(ButtonStyle::Primary)
             .enabled(has_url)
     };
-    let missing = r.missing(&api.variables());
+    let job = api.job_for(r, tab.origin);
+    let missing = job.request.missing(&job.vars);
     let mut rows = vec![
         row(head).spacing(6.0),
         row([
@@ -734,6 +1406,13 @@ pub fn tab(api: &Api, tab: &ReqTab) -> Node {
                 "settings",
             ),
             section_button(t!("api.tests").to_string(), ReqSection::Tests, s, "tests"),
+            section_button(
+                t!("api.script").to_string(),
+                ReqSection::Scripts,
+                s,
+                "scripts",
+            ),
+            section_button(t!("api.code").to_string(), ReqSection::Code, s, "code"),
         ])
         .spacing(4.0),
     );
@@ -771,9 +1450,11 @@ mod tests {
                     id: 2,
                     name: "Admin".into(),
                     items: vec![],
+                    ..Folder::default()
                 }),
                 Item::Request(request),
             ],
+            ..Collection::default()
         }];
         api.open.insert(1);
         let json = serde_json::to_value(panel(&api)).unwrap().to_string();
@@ -863,5 +1544,214 @@ mod tests {
         }
         // No pseudo-picto of characters is left.
         assert!(!json.contains("\"label\":\"▤\"") && !json.contains("\"label\":\"↓\""));
+    }
+
+    fn drawn(node: &Node) -> String {
+        serde_json::to_string(node).unwrap()
+    }
+
+    #[test]
+    fn each_kind_of_sign_in_draws_its_own_fields() {
+        let ids = |kind: AuthKind| {
+            let auth = Auth {
+                kind,
+                ..Auth::default()
+            };
+            drawn(&column(auth_fields(
+                "au",
+                &auth,
+                "oauth_get",
+                "oauth_forget",
+            )))
+        };
+        assert!(ids(AuthKind::Bearer).contains("au:token"));
+        assert!(
+            ids(AuthKind::Digest).contains("au:user") && ids(AuthKind::Digest).contains("au:pass")
+        );
+        let aws = ids(AuthKind::AwsSigV4);
+        for id in [
+            "au:access_key",
+            "au:secret_key",
+            "au:session_token",
+            "au:region",
+            "au:service",
+        ] {
+            assert!(aws.contains(id), "{id}");
+        }
+        let jwt = ids(AuthKind::Jwt);
+        assert!(
+            jwt.contains("au:jwt_alg")
+                && jwt.contains("au:jwt_secret")
+                && jwt.contains("au:jwt_payload")
+        );
+        let oauth = ids(AuthKind::OAuth2);
+        assert!(
+            oauth.contains("au:flow")
+                && oauth.contains("au:token_url")
+                && oauth.contains("oauth_get")
+        );
+        assert!(!oauth.contains("au:auth_url"), "only the code flow has one");
+        let code = drawn(&column(auth_fields(
+            "au",
+            &Auth {
+                kind: AuthKind::OAuth2,
+                oauth_flow: OAuthFlow::AuthorizationCode,
+                ..Auth::default()
+            },
+            "oauth_get",
+            "oauth_forget",
+        )));
+        assert!(code.contains("au:auth_url") && code.contains("au:redirect"));
+        // The secrets are hidden as they are typed.
+        assert!(jwt.contains("\"secret\":true"));
+    }
+
+    #[test]
+    fn the_new_sections_of_a_request_and_of_an_answer_are_drawn() {
+        let mut api = Api::load();
+        api.collections.clear();
+        let mut t = ReqTab::new(crate::api::model::Request::new("r"), None);
+        t.request.url = "https://x.test/a".into();
+        t.request.examples.push(crate::api::model::Example {
+            name: "ok".into(),
+            status: 200,
+            headers: vec![],
+            body: "{\"a\":1}".into(),
+            time: String::new(),
+        });
+        for (section, id) in [
+            (ReqSection::Scripts, "pre_script"),
+            (ReqSection::Code, "code_language"),
+            (ReqSection::Auth, "auth_kind"),
+        ] {
+            t.section = section;
+            assert!(drawn(&tab(&api, &t)).contains(id), "{id}");
+        }
+        t.request.body.kind = BodyKind::GraphQl;
+        t.section = ReqSection::Body;
+        let page = drawn(&tab(&api, &t));
+        assert!(page.contains("gql_vars") && page.contains("gql_schema"));
+        // The code follows the address.
+        t.section = ReqSection::Code;
+        assert!(drawn(&tab(&api, &t)).contains("curl"));
+        t.code_language = Some("Python (requests)".into());
+        assert!(drawn(&tab(&api, &t)).contains("requests.request"));
+        // An answer, with its timing, its console, its diff and its examples.
+        let mut response = http::Response {
+            status: 200,
+            reason: "OK".into(),
+            body: b"{\"a\":2}".to_vec(),
+            ms: 40,
+            timing: http::Timing {
+                dns: Some(3),
+                connect: 10,
+                wait: 20,
+                download: 7,
+            },
+            chain: vec![http::Hop {
+                status: 301,
+                url: "http://a".into(),
+                location: "http://b".into(),
+            }],
+            ..http::Response::default()
+        };
+        response.url = "http://b".into();
+        let mut done = crate::state::process_plain(response);
+        done.logs = vec!["hello".into()];
+        t.response = Some(crate::state::ResponseView::new(done));
+        t.resp_section = RespSection::Timing;
+        let timing = drawn(&tab(&api, &t));
+        assert!(timing.contains("3 ms") && timing.contains("301 http://a → http://b"));
+        t.resp_section = RespSection::Console;
+        assert!(drawn(&tab(&api, &t)).contains("hello"));
+        t.resp_section = RespSection::Diff;
+        let diff = drawn(&tab(&api, &t));
+        assert!(
+            diff.contains("resp_diff") && diff.contains("+  \\\"a\\\": 2"),
+            "{diff}"
+        );
+        t.resp_section = RespSection::Examples;
+        let examples = drawn(&tab(&api, &t));
+        assert!(examples.contains("example_save") && examples.contains("example_del:0"));
+    }
+
+    #[test]
+    fn a_stream_and_a_socket_are_shown_as_they_go() {
+        let api = Api::load();
+        let mut t = ReqTab::new(crate::api::model::Request::new("r"), None);
+        t.sending = true;
+        t.stream = Some(crate::state::StreamView {
+            status: 200,
+            reason: "OK".into(),
+            body: b"data: 1\n\ndata: 2\n\n".to_vec(),
+            ..Default::default()
+        });
+        let page = drawn(&tab(&api, &t));
+        assert!(
+            page.contains("data: 2") && page.contains("2 events"),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn the_windows_of_the_new_features_are_drawn() {
+        let mut api = Api::load();
+        let mut request = crate::api::model::Request::new("users");
+        request.id = 3;
+        api.collections = vec![Collection {
+            id: 1,
+            name: "Shop".into(),
+            items: vec![Item::Request(request)],
+            ..Collection::default()
+        }];
+        for (dialog, expected) in [
+            (
+                Dialog::RunSetup {
+                    collection: 1,
+                    target: 0,
+                },
+                "run_go",
+            ),
+            (Dialog::Cookies, "cookie_add"),
+            (Dialog::Export { collection: 1 }, "export_go"),
+            (
+                Dialog::Scope {
+                    collection: 1,
+                    id: 0,
+                    section: crate::state::ScopeSection::Auth,
+                },
+                "sau:kind",
+            ),
+            (
+                Dialog::Scope {
+                    collection: 1,
+                    id: 0,
+                    section: crate::state::ScopeSection::Variables,
+                },
+                "sadd:svars",
+            ),
+            (
+                Dialog::Scope {
+                    collection: 1,
+                    id: 0,
+                    section: crate::state::ScopeSection::Scripts,
+                },
+                "spre",
+            ),
+        ] {
+            assert!(
+                drawn(&dialog_view(&api, &dialog)).contains(expected),
+                "{expected}"
+            );
+        }
+        // The menu of the collection offers the new actions.
+        let json = drawn(&panel(&api));
+        for action in ["scope", "run_setup", "mock_toggle", "export"] {
+            assert!(
+                json.contains(&format!("\"action\":\"{action}\"")),
+                "{action}"
+            );
+        }
+        assert!(json.contains("run_request"));
     }
 }

@@ -5,8 +5,8 @@ use serde_json::{json, Map, Value};
 
 use super::curl::{pairs_of, percent_decode};
 use super::model::{
-    Auth, AuthKind, Body, BodyKind, Collection, Environment, Folder, Item, Method, Pair, Request,
-    Variable,
+    Auth, AuthKind, Body, BodyKind, Collection, Environment, Folder, Item, Method, OAuthFlow, Pair,
+    Request, Scope, Variable,
 };
 
 pub const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
@@ -19,6 +19,8 @@ pub struct Imported {
     pub variables: Vec<Variable>,
     /// Things that were left out or changed, to tell the user.
     pub warnings: Vec<String>,
+    /// Other environments the files carried (each with its own name).
+    pub environments: Vec<Environment>,
 }
 
 /// The text of a field that may be a string or missing.
@@ -75,6 +77,54 @@ fn read_auth(auth: &Value, warnings: &mut Vec<String>, name: &str) -> Option<Aut
             key_in_header: entry(&auth["apikey"], "in") != "query",
             ..Auth::default()
         },
+        "digest" => Auth {
+            kind: AuthKind::Digest,
+            username: entry(&auth["digest"], "username"),
+            password: entry(&auth["digest"], "password"),
+            ..Auth::default()
+        },
+        "awsv4" => Auth {
+            kind: AuthKind::AwsSigV4,
+            access_key: entry(&auth["awsv4"], "accessKey"),
+            secret_key: entry(&auth["awsv4"], "secretKey"),
+            session_token: entry(&auth["awsv4"], "sessionToken"),
+            region: entry(&auth["awsv4"], "region"),
+            service: entry(&auth["awsv4"], "service"),
+            ..Auth::default()
+        },
+        "oauth2" => {
+            let o = &auth["oauth2"];
+            Auth {
+                kind: AuthKind::OAuth2,
+                oauth_flow: match entry(o, "grant_type").as_str() {
+                    "authorization_code" | "authorization_code_with_pkce" => {
+                        OAuthFlow::AuthorizationCode
+                    }
+                    "password_credentials" | "password" => OAuthFlow::Password,
+                    _ => OAuthFlow::ClientCredentials,
+                },
+                token_url: entry(o, "accessTokenUrl"),
+                auth_url: entry(o, "authUrl"),
+                redirect_uri: entry(o, "redirect_uri"),
+                client_id: entry(o, "clientId"),
+                client_secret: entry(o, "clientSecret"),
+                scope: entry(o, "scope"),
+                username: entry(o, "username"),
+                password: entry(o, "password"),
+                ..Auth::default()
+            }
+        }
+        "jwt" => {
+            let j = &auth["jwt"];
+            let alg = entry(j, "algorithm");
+            Auth {
+                kind: AuthKind::Jwt,
+                jwt_alg: if alg.is_empty() { "HS256".into() } else { alg },
+                jwt_secret: entry(j, "secret"),
+                jwt_payload: entry(j, "payload"),
+                ..Auth::default()
+            }
+        }
         other => {
             warnings.push(t!("api.warn_auth", name = name, other = other).to_string());
             Auth::default()
@@ -82,10 +132,20 @@ fn read_auth(auth: &Value, warnings: &mut Vec<String>, name: &str) -> Option<Aut
     })
 }
 
-fn read_request(item: &Value, inherited: &Option<Auth>, warnings: &mut Vec<String>) -> Request {
+/// What a collection or a folder says about the sign-in.
+fn read_scope(value: &Value, warnings: &mut Vec<String>, name: &str) -> Scope {
+    Scope {
+        auth: read_auth(&value["auth"], warnings, name).unwrap_or(Scope::default().auth),
+        ..Scope::default()
+    }
+}
+
+fn read_request(item: &Value, warnings: &mut Vec<String>) -> Request {
     let name = text(&item["name"]);
     let source = &item["request"];
     let mut request = Request::new(&name);
+    // Its own sign-in, or the one of its folder or collection.
+    request.auth.kind = AuthKind::Inherit;
     // A request written as just an address.
     if let Value::String(url) = source {
         request.url = url.clone();
@@ -203,41 +263,37 @@ fn read_request(item: &Value, inherited: &Option<Auth>, warnings: &mut Vec<Strin
             };
         }
         Some("graphql") => {
-            let payload = json!({
-                "query": text(&body["graphql"]["query"]),
-                "variables": serde_json::from_str::<Value>(&text(&body["graphql"]["variables"])).unwrap_or(json!({})),
-            });
             request.body = Body {
-                kind: BodyKind::Json,
-                text: serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                kind: BodyKind::GraphQl,
+                text: text(&body["graphql"]["query"]),
+                variables: text(&body["graphql"]["variables"]),
                 ..Body::default()
             };
         }
         _ => {}
     }
-    // The sign-in: its own, or the one of the folder or the collection.
-    request.auth = read_auth(&source["auth"], warnings, &name)
-        .or_else(|| inherited.clone())
-        .unwrap_or_default();
+    if let Some(auth) = read_auth(&source["auth"], warnings, &name) {
+        request.auth = auth;
+    }
     request
 }
 
-fn read_items(items: &Value, inherited: &Option<Auth>, warnings: &mut Vec<String>) -> Vec<Item> {
+fn read_items(items: &Value, warnings: &mut Vec<String>) -> Vec<Item> {
     items
         .as_array()
         .map(|list| {
             list.iter()
                 .map(|item| {
                     if item["item"].is_array() {
-                        let own = read_auth(&item["auth"], warnings, &text(&item["name"]))
-                            .or_else(|| inherited.clone());
+                        let name = text(&item["name"]);
                         Item::Folder(Folder {
                             id: 0,
-                            name: text(&item["name"]),
-                            items: read_items(&item["item"], &own, warnings),
+                            scope: read_scope(item, warnings, &name),
+                            items: read_items(&item["item"], warnings),
+                            name,
                         })
                     } else {
-                        Item::Request(read_request(item, inherited, warnings))
+                        Item::Request(read_request(item, warnings))
                     }
                 })
                 .collect()
@@ -302,8 +358,8 @@ pub fn import_collection(json: &str) -> Result<Imported, String> {
     if scripts > 0 {
         warnings.push(t!("api.postman_scripts", n = scripts).to_string());
     }
-    let auth = read_auth(&value["auth"], &mut warnings, "collection");
-    let items = read_items(&value["item"], &auth, &mut warnings);
+    let scope = read_scope(&value, &mut warnings, "collection");
+    let items = read_items(&value["item"], &mut warnings);
     Ok(Imported {
         collection: Collection {
             id: 0,
@@ -316,9 +372,12 @@ pub fn import_collection(json: &str) -> Result<Imported, String> {
                 }
             },
             items,
+            scope,
+            ..Collection::default()
         },
         variables: read_variables(&value["variable"]),
         warnings,
+        ..Imported::default()
     })
 }
 
@@ -372,7 +431,9 @@ fn auth_json(auth: &Auth) -> Option<Value> {
         )
     };
     match auth.kind {
-        AuthKind::None => None,
+        // In Postman, no sign-in at all means the one above; `noauth` is none.
+        AuthKind::Inherit => None,
+        AuthKind::None => Some(json!({"type": "noauth"})),
         AuthKind::Bearer => {
             Some(json!({"type": "bearer", "bearer": list(&[("token", &auth.token)])}))
         }
@@ -382,6 +443,32 @@ fn auth_json(auth: &Auth) -> Option<Value> {
             ("key", &auth.key_name),
             ("value", &auth.key_value),
             ("in", if auth.key_in_header { "header" } else { "query" })])})),
+        AuthKind::Digest => Some(json!({"type": "digest", "digest": list(&[
+            ("username", &auth.username), ("password", &auth.password)])})),
+        AuthKind::AwsSigV4 => Some(json!({"type": "awsv4", "awsv4": list(&[
+            ("accessKey", &auth.access_key),
+            ("secretKey", &auth.secret_key),
+            ("sessionToken", &auth.session_token),
+            ("region", &auth.region),
+            ("service", &auth.service)])})),
+        AuthKind::OAuth2 => Some(json!({"type": "oauth2", "oauth2": list(&[
+            ("grant_type", match auth.oauth_flow {
+                OAuthFlow::ClientCredentials => "client_credentials",
+                OAuthFlow::AuthorizationCode => "authorization_code_with_pkce",
+                OAuthFlow::Password => "password_credentials",
+            }),
+            ("accessTokenUrl", &auth.token_url),
+            ("authUrl", &auth.auth_url),
+            ("redirect_uri", &auth.redirect_uri),
+            ("clientId", &auth.client_id),
+            ("clientSecret", &auth.client_secret),
+            ("scope", &auth.scope),
+            ("username", &auth.username),
+            ("password", &auth.password)])})),
+        AuthKind::Jwt => Some(json!({"type": "jwt", "jwt": list(&[
+            ("algorithm", &auth.jwt_alg),
+            ("secret", &auth.jwt_secret),
+            ("payload", &auth.jwt_payload)])})),
     }
 }
 
@@ -456,6 +543,13 @@ fn request_json(request: &Request) -> Value {
                 json!({"mode": "file", "file": {"src": request.body.file}}),
             );
         }
+        BodyKind::GraphQl => {
+            out.insert(
+                "body".into(),
+                json!({"mode": "graphql", "graphql": {
+                    "query": request.body.text, "variables": request.body.variables}}),
+            );
+        }
     }
     if let Some(auth) = auth_json(&request.auth) {
         out.insert("auth".into(), auth);
@@ -468,7 +562,13 @@ fn items_json(items: &[Item]) -> Value {
         items
             .iter()
             .map(|item| match item {
-                Item::Folder(f) => json!({"name": f.name, "item": items_json(&f.items)}),
+                Item::Folder(f) => {
+                    let mut o = json!({"name": f.name, "item": items_json(&f.items)});
+                    if let Some(auth) = auth_json(&f.scope.auth) {
+                        o["auth"] = auth;
+                    }
+                    o
+                }
                 Item::Request(r) => json!({"name": r.title(), "request": request_json(r)}),
             })
             .collect(),
@@ -477,10 +577,16 @@ fn items_json(items: &[Item]) -> Value {
 
 /// A collection as a file Postman reads.
 pub fn export_collection(collection: &Collection) -> String {
-    let value = json!({
+    let mut value = json!({
         "info": {"name": collection.name, "schema": SCHEMA},
         "item": items_json(&collection.items),
     });
+    if let Some(auth) = auth_json(&collection.scope.auth) {
+        value["auth"] = auth;
+    }
+    if !collection.scope.vars.is_empty() {
+        value["variable"] = pairs_json(&collection.scope.vars);
+    }
     serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 
@@ -533,7 +639,7 @@ mod tests {
             "body": {"mode": "urlencoded", "urlencoded": [{"key": "a", "value": "1"}]}}},
           {"name": "Multipart", "request": {"method": "POST", "url": {"raw": "{{base}}/m"},
             "body": {"mode": "formdata", "formdata": [{"key": "t", "value": "x", "type": "text"}, {"key": "f", "type": "file", "src": "/tmp/a"}]}}},
-          {"name": "Oauth", "request": {"method": "GET", "url": {"raw": "{{base}}/o"}, "auth": {"type": "oauth2"}}}
+          {"name": "Oauth", "request": {"method": "GET", "url": {"raw": "{{base}}/o"}, "auth": {"type": "hawk"}}}
         ]},
         {"name": "Just an address", "request": "https://x.test/plain"}
       ]
@@ -564,9 +670,14 @@ mod tests {
         assert!(list.params[0].enabled && !list.params[1].enabled);
         assert_eq!(list.headers.len(), 2);
         assert!(!list.headers[1].enabled);
-        // The sign-in of the collection goes down to a request that has none.
+        // The sign-in of the collection stays with the collection, and the
+        // request that has none inherits it.
+        assert_eq!(list.auth.kind, AuthKind::Inherit);
         assert_eq!(
-            (list.auth.kind, list.auth.token.as_str()),
+            (
+                got.collection.scope.auth.kind,
+                got.collection.scope.auth.token.as_str()
+            ),
             (AuthKind::Bearer, "{{token}}")
         );
         let Item::Folder(users) = &got.collection.items[1] else {
@@ -581,8 +692,9 @@ mod tests {
             (Method::Post, BodyKind::Json)
         );
         assert_eq!(create.body.text, "{\"a\": 1}");
-        // The folder's own sign-in comes down; a request's own one wins.
-        assert_eq!(create.auth.kind, AuthKind::Basic);
+        // The folder keeps its own sign-in; a request's own one wins.
+        assert_eq!(create.auth.kind, AuthKind::Inherit);
+        assert_eq!(users.scope.auth.kind, AuthKind::Basic);
         let Item::Request(own) = &users.items[1] else {
             panic!()
         };
@@ -608,7 +720,7 @@ mod tests {
         // What was changed or left out is said.
         assert_eq!(got.warnings.len(), 2, "{:?}", got.warnings);
         assert!(got.warnings.iter().any(|w| w.contains("multipart")));
-        assert!(got.warnings.iter().any(|w| w.contains("oauth2")));
+        assert!(got.warnings.iter().any(|w| w.contains("hawk")));
     }
 
     #[test]
@@ -672,15 +784,15 @@ mod tests {
         };
         assert_eq!(r.url, "http://api.test/v1/items");
         assert_eq!(r.params, vec![Pair::new("a", "1")]);
-        // A GraphQL body is a JSON one.
+        // A GraphQL body stays one.
         let gql = r#"{"info":{"name":"g"},"item":[{"name":"q","request":{"method":"POST","url":"https://x",
           "body":{"mode":"graphql","graphql":{"query":"{ me { id } }","variables":"{\"a\":1}"}}}}]}"#;
         let got = import_collection(gql).unwrap();
         let Item::Request(r) = &got.collection.items[0] else {
             panic!()
         };
-        assert_eq!(r.body.kind, BodyKind::Json);
-        assert!(r.body.text.contains("me { id }") && r.body.text.contains("\"a\": 1"));
+        assert_eq!(r.body.kind, BodyKind::GraphQl);
+        assert!(r.body.text.contains("me { id }") && r.body.variables.contains("\"a\":1"));
     }
 
     #[test]

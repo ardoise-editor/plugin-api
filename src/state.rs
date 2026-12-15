@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::checks::{self, Outcome};
+use crate::api::checks::Outcome;
 use crate::api::http::{self, Response};
 use crate::api::model::{self, Collection, Environment, Folder, Item, Request};
+use crate::api::pipeline::{self, Job};
+use crate::api::runner;
 use crate::api::store::{self, HistoryEntry};
 
 /// Most of a body that is shown.
@@ -27,6 +29,10 @@ pub enum ReqSection {
     Auth,
     Settings,
     Tests,
+    /// The scripts before and after the request.
+    Scripts,
+    /// The request as code in another language.
+    Code,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +42,14 @@ pub enum RespSection {
     Headers,
     Cookies,
     Tests,
+    /// How long the parts took, and the redirects.
+    Timing,
+    /// What the scripts printed.
+    Console,
+    /// How the answer differs from another.
+    Diff,
+    /// The answers kept with the request.
+    Examples,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,9 +73,46 @@ pub enum Dialog {
         error: Option<String>,
     },
     Environments,
-    /// What an import or a run said.
     /// What an import or a run of a collection found: title, lines.
     Report(String, Vec<String>),
+    /// What a run is run with (a data file, a pause, stopping), before it.
+    RunSetup {
+        collection: u64,
+        target: u64,
+    },
+    /// The report of the last run, to read and to export.
+    RunResults(String),
+    /// What a collection or a folder gives to what it holds.
+    Scope {
+        collection: u64,
+        id: u64,
+        section: ScopeSection,
+    },
+    /// The cookies of the session.
+    Cookies,
+    /// The format a collection is written in.
+    Export {
+        collection: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeSection {
+    #[default]
+    Variables,
+    Headers,
+    Auth,
+    Scripts,
+}
+
+/// What a run is run with.
+#[derive(Debug, Clone, Default)]
+pub struct RunSetup {
+    pub data_path: String,
+    pub rows: Vec<std::collections::HashMap<String, String>>,
+    pub delay_ms: u64,
+    pub stop_on_failure: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +145,7 @@ pub struct ResponseView {
     /// The match Enter went to in the search: its start and end in `shown`.
     pub found: Option<(usize, usize)>,
     pub outcomes: Vec<Outcome>,
+    pub logs: Vec<String>,
 }
 
 /// The place of the next `needle` in `text`, from `from` on and then from
@@ -165,35 +217,35 @@ pub struct Processed {
     pub outcomes: Vec<Outcome>,
     /// The values to keep: the variable, and the value or why there is none.
     pub kept: Vec<(String, Result<String, String>)>,
+    pub logs: Vec<String>,
 }
 
-/// Parses the body once for everything: its kind, its layout, the tests
-/// and the values kept.
-pub fn process(
-    response: Response,
-    tests: &[model::Check],
-    extracts: &[model::Extract],
-    vars: &HashMap<String, String>,
-) -> Processed {
+/// Parses the body once for everything: its kind and its layout; and judges
+/// it (the tests, the values kept, the scripts).
+pub fn process(response: Response, sent: &pipeline::Sent) -> Processed {
+    let judged = pipeline::judge(sent, &response);
+    let mut done = process_plain(response);
+    done.outcomes = judged.outcomes;
+    done.kept = judged.kept;
+    done.logs = judged.logs;
+    done
+}
+
+/// An answer with nothing to judge it by.
+pub fn process_plain(response: Response) -> Processed {
     let kind = http::kind_of(response.header("content-type"), &response.body);
     let pretty = if kind == http::Kind::Binary || response.body.len() > MAX_PRETTY {
         None
     } else {
         http::pretty(kind, &response.text())
     };
-    let json = if tests.iter().any(|c| c.enabled) || extracts.iter().any(|e| e.enabled) {
-        checks::parse(&response)
-    } else {
-        None
-    };
-    let outcomes = checks::evaluate_with(tests, &response, vars, &json);
-    let kept = checks::extract_with(extracts, &response, &json);
     Processed {
         response,
         kind,
         pretty,
-        outcomes,
-        kept,
+        outcomes: Vec::new(),
+        kept: Vec::new(),
+        logs: Vec::new(),
     }
 }
 
@@ -209,6 +261,7 @@ impl ResponseView {
             search: String::new(),
             found: None,
             outcomes: done.outcomes,
+            logs: done.logs,
         };
         view.show();
         view
@@ -242,6 +295,14 @@ impl ResponseView {
             return 0;
         }
         self.shown.to_ascii_lowercase().matches(&needle).count()
+    }
+
+    /// The body as it is shown (laid out or as it came), whole.
+    pub fn text(&self) -> String {
+        match (&self.pretty, self.show_pretty) {
+            (Some(pretty), true) => pretty.clone(),
+            _ => self.response.text(),
+        }
     }
 
     /// The extension the body is highlighted as.
@@ -281,6 +342,72 @@ pub struct ReqTab {
     pub error: Option<String>,
     #[serde(skip)]
     pub notice: Option<String>,
+    /// What a stream of events has told so far.
+    #[serde(skip)]
+    pub stream: Option<StreamView>,
+    /// To stop what is going on for this tab.
+    #[serde(skip)]
+    pub abort: Option<tokio::task::AbortHandle>,
+    /// The answer before the last one, to compare with.
+    #[serde(skip)]
+    pub previous: Option<Snapshot>,
+    /// What the answer is compared with: `previous`, or the name of an example.
+    #[serde(skip)]
+    pub compare: Option<String>,
+    /// The names of the fields of a GraphQL schema, found by asking the server.
+    #[serde(skip)]
+    pub schema: Vec<crate::api::graphql::Entry>,
+    /// A WebSocket connection.
+    #[serde(skip)]
+    pub socket: Option<crate::api::socket::Session>,
+    /// The message typed for a WebSocket.
+    #[serde(skip)]
+    pub message: String,
+    /// The language the code of the request is written in.
+    #[serde(skip)]
+    pub code_language: Option<String>,
+}
+
+/// An answer kept in memory to be compared with the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub status: u16,
+    pub body: String,
+}
+
+/// A stream of events as it comes.
+#[derive(Debug, Clone, Default)]
+pub struct StreamView {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// What was last drawn (the drawing is not done for each chunk).
+    pub drawn: Option<std::time::Instant>,
+}
+
+impl StreamView {
+    /// The events so far, as the text they came in.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// How many events came (they end with a blank line).
+    pub fn events(&self) -> usize {
+        self.text().replace("\r\n", "\n").matches("\n\n").count()
+    }
+
+    /// What was received, as an answer.
+    pub fn response(&self) -> Response {
+        Response {
+            status: self.status,
+            reason: self.reason.clone(),
+            version: "HTTP".into(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+            ..Response::default()
+        }
+    }
 }
 
 impl ReqTab {
@@ -297,6 +424,14 @@ impl ReqTab {
             token: 0,
             error: None,
             notice: None,
+            stream: None,
+            abort: None,
+            previous: None,
+            compare: None,
+            schema: Vec::new(),
+            socket: None,
+            message: String::new(),
+            code_language: None,
         }
     }
 
@@ -358,6 +493,16 @@ pub struct Api {
     pub counter: u64,
     /// A collection is being run.
     pub running: Option<String>,
+    pub run_handle: Option<tokio::task::AbortHandle>,
+    pub run_setup: RunSetup,
+    /// The report of the last run, with the name it was run under.
+    pub last_run: Option<(String, runner::Report)>,
+    /// The collections that are served by the mock server, with its address.
+    pub mocks: HashMap<u64, crate::api::mock::Mock>,
+    /// A cookie being written in the window of the cookies: host, name, value.
+    pub new_cookie: (String, String, String),
+    /// The format picked to export a collection.
+    pub export_format: String,
 }
 
 impl Api {
@@ -380,6 +525,12 @@ impl Api {
             tabs: BTreeMap::new(),
             counter: 0,
             running: None,
+            run_handle: None,
+            run_setup: RunSetup::default(),
+            last_run: None,
+            mocks: HashMap::new(),
+            new_cookie: Default::default(),
+            export_format: String::new(),
         }
     }
 
@@ -402,6 +553,12 @@ impl Api {
             tabs: BTreeMap::new(),
             counter: 0,
             running: None,
+            run_handle: None,
+            run_setup: RunSetup::default(),
+            last_run: None,
+            mocks: HashMap::new(),
+            new_cookie: Default::default(),
+            export_format: String::new(),
         };
         // Whatever has no number gets one (a file written by hand).
         let mut next = api.next_id;
@@ -475,6 +632,23 @@ impl Api {
             .unwrap_or_default()
     }
 
+    /// The request of a tab as it is sent: what its folders and its
+    /// collection give it, and the variables it is sent with (those of the
+    /// collection and its folders, under those of the environment).
+    pub fn job_for(&self, request: &Request, origin: Option<(u64, u64)>) -> Job {
+        let inherited = origin
+            .and_then(|(c, r)| self.collection(c).map(|col| col.inherited(r)))
+            .unwrap_or_default();
+        let mut vars = inherited.vars.clone();
+        vars.extend(self.variables());
+        Job {
+            request: request.with_scope(&inherited),
+            vars,
+            pre: inherited.pre_scripts,
+            post: inherited.post_scripts,
+        }
+    }
+
     pub fn save_collection(&self, id: u64) {
         if let Some(c) = self.collection(id) {
             store::save_collection(c);
@@ -539,6 +713,17 @@ impl Api {
             }
         }
     }
+}
+
+/// A time of a token (seconds since 1970), as `HH:MM:SS` of this machine.
+pub fn clock(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// The current time, as the history writes it: `YYYY-MM-DD HH:MM:SS`.

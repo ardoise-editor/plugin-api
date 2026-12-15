@@ -108,6 +108,23 @@ fn keychain_load(id: u64, name: &str) -> Option<String> {
     found
 }
 
+/// A stable number for a text (FNV-1a), to give a token a place in the
+/// keychain.
+fn text_id(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Keeps what an authorization server gave (an empty text forgets it).
+pub fn token_save(key: &str, value: &str) {
+    keychain_save(text_id(key), "oauth:token", value);
+}
+
+pub fn token_load(key: &str) -> Option<String> {
+    keychain_load(text_id(key), "oauth:token")
+}
+
 /// The name a secret goes by in the keychain.
 fn secret_name(key: &str) -> String {
     format!("api:{key}")
@@ -115,12 +132,8 @@ fn secret_name(key: &str) -> String {
 
 /// The credentials of a request's Auth, by the name they have in the
 /// keychain.
-fn auth_secrets(request: &mut Request) -> [(&'static str, &mut String); 3] {
-    [
-        ("apiauth:token", &mut request.auth.token),
-        ("apiauth:password", &mut request.auth.password),
-        ("apiauth:key", &mut request.auth.key_value),
-    ]
+fn auth_secrets(request: &mut Request) -> [(&'static str, &mut String); 7] {
+    request.auth.secrets_mut()
 }
 
 /// A value that is only variables (`{{token}}`) holds no secret by itself.
@@ -206,25 +219,33 @@ fn scrub_url(url: &str) -> String {
     out
 }
 
-fn each_request(items: &mut [Item], f: &mut impl FnMut(&mut Request)) {
-    for item in items {
-        match item {
-            Item::Request(r) => f(r),
-            Item::Folder(folder) => each_request(&mut folder.items, f),
+/// Every sign-in of a collection with the number it is kept under: the
+/// collection, its folders and its requests.
+fn each_auth(collection: &mut Collection, f: &mut impl FnMut(u64, &mut super::model::Auth)) {
+    fn walk(items: &mut [Item], f: &mut impl FnMut(u64, &mut super::model::Auth)) {
+        for item in items {
+            match item {
+                Item::Request(r) => f(r.id, &mut r.auth),
+                Item::Folder(folder) => {
+                    f(folder.id, &mut folder.scope.auth);
+                    walk(&mut folder.items, f);
+                }
+            }
         }
     }
+    f(collection.id, &mut collection.scope.auth);
+    walk(&mut collection.items, f);
 }
 
 /// Takes the Auth credentials of the requests out of a collection about to
 /// be written (the file is meant to be shared, even versioned): they go to
 /// the keychain, and stay in the file only where there is none.
 fn move_auth_to_keychain(collection: &mut Collection) {
-    each_request(&mut collection.items, &mut |request| {
-        let id = request.id;
+    each_auth(collection, &mut |id, auth| {
         if id == 0 {
             return;
         }
-        for (name, value) in auth_secrets(request) {
+        for (name, value) in auth.secrets_mut() {
             if value.is_empty() || only_variables(value) {
                 // Nothing to hide; an older secret is not to come back.
                 let _ = keychain_save(id, name, "");
@@ -237,9 +258,8 @@ fn move_auth_to_keychain(collection: &mut Collection) {
 
 /// The reverse, for a collection just read.
 fn restore_auth_from_keychain(collection: &mut Collection) {
-    each_request(&mut collection.items, &mut |request| {
-        let id = request.id;
-        for (name, value) in auth_secrets(request) {
+    each_auth(collection, &mut |id, auth| {
+        for (name, value) in auth.secrets_mut() {
             if id != 0 && value.is_empty() {
                 if let Some(secret) = keychain_load(id, name) {
                     *value = secret;
@@ -342,9 +362,8 @@ pub fn delete_collection(id: u64) {
             .ok()
             .and_then(|t| serde_json::from_str::<Collection>(&t).ok())
         {
-            each_request(&mut collection.items, &mut |request| {
-                let rid = request.id;
-                for (name, _) in auth_secrets(request) {
+            each_auth(&mut collection, &mut |rid, auth| {
+                for (name, _) in auth.secrets_mut() {
                     let _ = keychain_save(rid, name, "");
                 }
             });
@@ -432,9 +451,8 @@ fn write_environments(environments: &[Environment], active: Option<u64>, next_id
 pub fn forget_every_secret(collections: &[Collection], environments: &[Environment]) {
     for collection in collections {
         let mut collection = collection.clone();
-        each_request(&mut collection.items, &mut |request| {
-            let id = request.id;
-            for (name, _) in auth_secrets(request) {
+        each_auth(&mut collection, &mut |id, auth| {
+            for (name, _) in auth.secrets_mut() {
                 crate::secrets::forget(id, name);
             }
         });
@@ -539,6 +557,9 @@ fn write_history(mut kept: Vec<HistoryEntry>) {
             }
         }
         request.url = scrub_url(&request.url);
+        // Answers kept as examples and the base of a sync are not history.
+        request.examples.clear();
+        request.sync_base = None;
     }
     if let Ok(text) = serde_json::to_string(&kept) {
         write(&root.join("history.json"), &text);
@@ -574,6 +595,7 @@ mod tests {
             id: 2,
             name: "shop".into(),
             items: vec![Item::Request(request.clone())],
+            ..Collection::default()
         };
         save_collection(&collection);
         let env = Environment {
@@ -681,6 +703,7 @@ mod tests {
             id: 8,
             name: "auth".into(),
             items: vec![Item::Request(request.clone())],
+            ..Collection::default()
         };
         save_collection(&collection);
         save_history(&[HistoryEntry {
@@ -699,6 +722,43 @@ mod tests {
     }
 
     #[test]
+    fn the_credentials_of_a_folder_and_of_a_collection_stay_out_of_the_files() {
+        use crate::api::model::{AuthKind, Folder};
+        let _guard = lock();
+        let secret_auth = |kind| crate::api::model::Auth {
+            kind,
+            client_secret: "cs-s3cret".into(),
+            secret_key: "sk-s3cret".into(),
+            jwt_secret: "jwt-s3cret".into(),
+            ..Default::default()
+        };
+        let mut collection = Collection {
+            id: 12,
+            name: "scoped".into(),
+            items: vec![Item::Folder(Folder {
+                id: 13,
+                name: "f".into(),
+                ..Folder::default()
+            })],
+            ..Collection::default()
+        };
+        collection.scope.auth = secret_auth(AuthKind::OAuth2);
+        if let Item::Folder(f) = &mut collection.items[0] {
+            f.scope.auth = secret_auth(AuthKind::Jwt);
+        }
+        save_collection(&collection);
+        let file = std::fs::read_to_string(dir().unwrap().join("collections/12.json")).unwrap();
+        for secret in ["cs-s3cret", "sk-s3cret", "jwt-s3cret"] {
+            assert!(!file.contains(secret), "{secret} is in the file");
+        }
+        assert_eq!(
+            load().collections.iter().find(|c| c.id == 12),
+            Some(&collection)
+        );
+        delete_collection(12);
+    }
+
+    #[test]
     fn removing_the_plugin_with_its_data_takes_every_secret_out_of_the_keychain() {
         let _guard = lock();
         let mut request = Request::new("login");
@@ -709,6 +769,7 @@ mod tests {
             id: 9,
             name: "auth".into(),
             items: vec![Item::Request(request)],
+            ..Collection::default()
         };
         save_collection(&collection);
         assert_eq!(
@@ -801,6 +862,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                ..Collection::default()
             });
         }
         delete_collection(1);
