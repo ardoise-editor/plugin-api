@@ -32,6 +32,8 @@ use state::{Api, Dialog, NameFor, Removal, ReqSection, RespSection, ResponseView
 
 const PANEL: &str = "api";
 const SETTINGS: &str = "settings";
+/// The window of the big dialogs (cURL, environments, cookies, scope, run, export).
+const DIALOG: &str = "dialog";
 
 /// What the client trusts and goes through (Preferences › Plugins).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +169,32 @@ fn lock(shared: &Arc<Mutex<Api>>) -> MutexGuard<'_, Api> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Draws the panel and the window of the big dialog (opened or closed with it).
+fn draw_panel_of(host: &Host, shared: &Arc<Mutex<Api>>) {
+    let (panel, head, content, open) = {
+        let api = lock(shared);
+        let head = api.dialog.as_ref().and_then(ui::window_head);
+        (ui::panel(&api), head, ui::window(&api), api.window.clone())
+    };
+    host.render(PANEL, panel);
+    // A big dialog is a window over the editor; it closes with the dialog.
+    match (head, content) {
+        (Some((title, icon)), Some(node)) => {
+            if open.as_deref() != Some(title.as_str()) {
+                let _ = host.open_dialog_with(DIALOG, title.clone(), icon, "");
+                lock(shared).window = Some(title);
+            }
+            host.render(DIALOG, node);
+        }
+        _ => {
+            if open.is_some() {
+                lock(shared).window = None;
+                host.close_tab(DIALOG);
+            }
+        }
+    }
+}
+
 /// The table of a request a name of the panel speaks of.
 /// The collection and the id (0: the collection itself) of a row of the
 /// tree: `c:<collection>:0`, `f:<collection>:<folder>`, `r:<collection>:<request>`.
@@ -194,8 +222,7 @@ impl ApiPlugin {
     }
 
     fn draw_panel(&self, host: &Host) {
-        let api = self.api();
-        host.render(PANEL, ui::panel(&api));
+        draw_panel_of(host, &self.shared);
     }
 
     fn draw_tab(&self, host: &Host, id: &str) {
@@ -628,7 +655,7 @@ impl ApiPlugin {
             (steps, name, api.variables())
         };
         host.notify(t!("api.running", name = name.as_str(), n = steps.len()).to_string());
-        host.render(PANEL, ui::panel(&self.api()));
+        self.draw_panel(host);
         let (shared, host) = (self.shared.clone(), host.clone());
         let task = self.runtime.spawn(async move {
             let report = runner::run(steps, vars, &options).await;
@@ -644,7 +671,8 @@ impl ApiPlugin {
             }
             api.last_run = Some((name, report));
             api.dialog = Some(Dialog::RunResults(String::new()));
-            host.render(PANEL, ui::panel(&api));
+            drop(api);
+            draw_panel_of(&host, &shared);
         });
         self.api().run_handle = Some(task.abort_handle());
     }
@@ -2368,7 +2396,7 @@ impl Plugin for ApiPlugin {
 
     fn ui_event(&mut self, host: &Host, event: &UiEvent) {
         match event.panel.as_str() {
-            PANEL => self.panel_event(host, event),
+            PANEL | DIALOG => self.panel_event(host, event),
             SETTINGS => {
                 let value = event.text().unwrap_or_default().to_string();
                 match event.action.as_str() {
@@ -2436,7 +2464,16 @@ impl Plugin for ApiPlugin {
         self.save(host, tab);
     }
 
-    fn tab_closed(&mut self, _: &Host, tab: &str) {
+    fn tab_closed(&mut self, host: &Host, tab: &str) {
+        if tab == DIALOG {
+            // Closed by its cross or Escape: the dialog is cancelled.
+            let was_open = self.api().window.take().is_some();
+            if was_open {
+                self.dialog_close();
+                self.draw_panel(host);
+            }
+            return;
+        }
         self.api().tabs.remove(tab);
         self.keep_tabs();
     }

@@ -198,9 +198,33 @@ fn item_menu(api: &Api, collection: &Collection, id: u64) -> Vec<MenuItem> {
     ])
 }
 
+/// What a big dialog is shown in: a window over the editor, with its title and
+/// picto. The small ones (a name, a question, a report) stay in the panel.
+pub fn window_head(dialog: &Dialog) -> Option<(String, &'static str)> {
+    Some(match dialog {
+        Dialog::Curl { .. } => (t!("api.import_curl").to_string(), "terminal"),
+        Dialog::Environments => (t!("api.environments").to_string(), "sliders-horizontal"),
+        Dialog::Cookies => (t!("api.cookies").to_string(), "cookie"),
+        Dialog::Scope { .. } => (t!("api.scope_title").to_string(), "sliders-horizontal"),
+        Dialog::RunSetup { .. } => (t!("api.run_go").to_string(), "play"),
+        Dialog::RunResults(_) => (t!("api.run_report").to_string(), "list-ordered"),
+        Dialog::Export { .. } => (t!("api.export").to_string(), "upload"),
+        _ => return None,
+    })
+}
+
+/// The content of the window of the dialog, if it has one.
+pub fn window(api: &Api) -> Option<Node> {
+    let dialog = api.dialog.as_ref()?;
+    window_head(dialog)?;
+    Some(dialog_view(api, dialog))
+}
+
 pub fn panel(api: &Api) -> Node {
     if let Some(dialog) = &api.dialog {
-        return dialog_view(api, dialog);
+        if window_head(dialog).is_none() {
+            return dialog_view(api, dialog);
+        }
     }
     let mut env_names = vec![t!("api.no_env").to_string()];
     env_names.extend(api.environments.iter().map(|e| e.name.clone()));
@@ -2086,5 +2110,48 @@ mod tests {
             "{ok}"
         );
         assert!(!ok.contains("Cookies 0") && !ok.contains("(0)"));
+    }
+
+    #[test]
+    fn the_big_forms_are_windows_and_the_small_ones_stay_in_the_panel() {
+        let mut api = Api::load();
+        api.collections.clear();
+        let big = [
+            Dialog::Curl { error: None },
+            Dialog::Environments,
+            Dialog::Cookies,
+            Dialog::Scope {
+                collection: 1,
+                id: 0,
+                section: crate::state::ScopeSection::Variables,
+            },
+            Dialog::RunSetup {
+                collection: 1,
+                target: 0,
+            },
+            Dialog::RunResults(String::new()),
+            Dialog::Export { collection: 1 },
+        ];
+        for dialog in big {
+            assert!(window_head(&dialog).is_some(), "{dialog:?}");
+            api.dialog = Some(dialog);
+            // The panel stays the tree; the form is what the window draws.
+            assert!(drawn(&panel(&api)).contains("add_menu"));
+            assert!(window(&api).is_some());
+        }
+        for dialog in [
+            Dialog::Name {
+                what: NameFor::NewCollection,
+                text: String::new(),
+            },
+            Dialog::Report("r".into(), vec![]),
+        ] {
+            assert!(window_head(&dialog).is_none());
+            api.dialog = Some(dialog);
+            assert!(!drawn(&panel(&api)).contains("add_menu"));
+            assert!(window(&api).is_none());
+        }
+        api.dialog = None;
+        assert!(window(&api).is_none());
     }
 }

@@ -483,6 +483,8 @@ pub struct Api {
     /// The item picked in the tree: (collection, item; 0 for the collection).
     pub picked: Option<(u64, u64)>,
     pub dialog: Option<Dialog>,
+    /// The title of the window a big dialog is shown in, while it is open.
+    pub window: Option<String>,
     /// The environment being edited in its window.
     pub editing_env: Option<u64>,
     /// The `curl` command typed in its window.
@@ -520,6 +522,7 @@ impl Api {
             side: Side::Collections,
             picked: None,
             dialog: None,
+            window: None,
             editing_env: None,
             curl: String::new(),
             tabs: BTreeMap::new(),
@@ -548,6 +551,7 @@ impl Api {
             side: Side::Collections,
             picked: None,
             dialog: None,
+            window: None,
             editing_env: None,
             curl: String::new(),
             tabs: BTreeMap::new(),
