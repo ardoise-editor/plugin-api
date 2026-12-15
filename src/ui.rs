@@ -99,11 +99,7 @@ fn tree_items(api: &Api, collection: &Collection, items: &[Item], needle: &str) 
         .filter(|i| needle.is_empty() || matches(i, needle))
         .map(|item| match item {
             Item::Request(r) => tree_item(format!("r:{}:{}", collection.id, r.id), r.title())
-                .selected(
-                    api.tabs
-                        .values()
-                        .any(|t| t.origin == Some((collection.id, r.id))),
-                )
+                .selected(api.focused_request() == Some((collection.id, r.id)))
                 .badge(r.method.as_str(), method_tone(r.method))
                 .menu(item_menu(api, collection, r.id)),
             Item::Folder(f) => tree_item(format!("f:{}:{}", collection.id, f.id), f.name.clone())
@@ -2671,5 +2667,51 @@ mod tests {
         // The methods are in color, the delete in red and the patch in violet.
         assert_eq!(method_tone(Method::Patch), Tone::Violet);
         let _ = &mut api;
+    }
+
+    #[test]
+    fn only_the_request_of_the_tab_worked_in_is_lit_in_the_tree() {
+        let mut api = Api::load();
+        let mut a = crate::api::model::Request::new("a");
+        a.id = 11;
+        let mut b = crate::api::model::Request::new("b");
+        b.id = 12;
+        api.collections = vec![Collection {
+            id: 1,
+            name: "Shop".into(),
+            items: vec![Item::Request(a.clone()), Item::Request(b.clone())],
+            ..Collection::default()
+        }];
+        api.open.insert(1);
+        let first = api.add_tab(a, Some((1, 11)));
+        let second = api.add_tab(b, Some((1, 12)));
+        fn is_lit(v: &serde_json::Value, id: &str) -> bool {
+            match v {
+                serde_json::Value::Object(m) => {
+                    (m.get("id").is_some_and(|i| i == id)
+                        && m.get("selected").is_some_and(|s| s == true))
+                        || m.values().any(|v| is_lit(v, id))
+                }
+                serde_json::Value::Array(l) => l.iter().any(|v| is_lit(v, id)),
+                _ => false,
+            }
+        }
+        let lit = |api: &Api| {
+            let value = serde_json::to_value(panel(api)).unwrap();
+            ["r:1:11", "r:1:12"]
+                .iter()
+                .filter(|id| is_lit(&value, id))
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        };
+        // Two tabs are open, none was worked in: nothing is lit.
+        assert!(lit(&api).is_empty());
+        api.focus = Some(first);
+        assert_eq!(lit(&api), ["r:1:11"]);
+        api.focus = Some(second);
+        assert_eq!(lit(&api), ["r:1:12"]);
+        // A tab that is gone lights nothing.
+        api.focus = Some("req-99".into());
+        assert!(lit(&api).is_empty());
     }
 }

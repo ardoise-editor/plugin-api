@@ -290,7 +290,9 @@ impl ApiPlugin {
             }
         };
         let _ = host.open_tab(&id, title);
+        self.api().focus = Some(id.clone());
         self.draw_tab(host, &id);
+        self.draw_panel(host);
         self.keep_tabs();
     }
 
@@ -2501,7 +2503,9 @@ impl Plugin for ApiPlugin {
             // A tab that came back with the session.
             tab => {
                 if self.api().tabs.contains_key(tab) {
+                    self.api().focus = Some(tab.to_string());
                     self.draw_tab(host, tab);
+                    self.draw_panel(host);
                 }
             }
         }
@@ -2557,7 +2561,21 @@ impl Plugin for ApiPlugin {
                     self.keep_network();
                 }
             }
-            tab => self.tab_event(host, tab, event),
+            tab => {
+                // Working in a tab makes it the one lit in the tree.
+                let moved = {
+                    let mut api = self.api();
+                    let moved = api.tabs.contains_key(tab) && api.focus.as_deref() != Some(tab);
+                    if moved {
+                        api.focus = Some(tab.to_string());
+                    }
+                    moved
+                };
+                if moved {
+                    self.draw_panel(host);
+                }
+                self.tab_event(host, tab, event)
+            }
         }
     }
 
@@ -2605,8 +2623,19 @@ impl Plugin for ApiPlugin {
             }
             return;
         }
-        self.api().tabs.remove(tab);
+        let was_focus = {
+            let mut api = self.api();
+            api.tabs.remove(tab);
+            let was = api.focus.as_deref() == Some(tab);
+            if was {
+                api.focus = None;
+            }
+            was
+        };
         self.keep_tabs();
+        if was_focus {
+            self.draw_panel(host);
+        }
     }
 
     fn settings_changed(&mut self, host: &Host, settings: &EditorSettings) {

@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-api"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "apple-native-keyring-store",
  "ardoise-plugin",

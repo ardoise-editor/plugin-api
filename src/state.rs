@@ -489,6 +489,9 @@ pub struct Api {
     pub side: Side,
     /// The item picked in the tree: (collection, item; 0 for the collection).
     pub picked: Option<(u64, u64)>,
+    /// The tab the user opened or worked in last: the one request lit in the
+    /// tree (the editor does not say which tab is shown).
+    pub focus: Option<String>,
     pub dialog: Option<Dialog>,
     /// The title of the window a big dialog is shown in, while it is open.
     pub window: Option<String>,
@@ -528,6 +531,7 @@ impl Api {
             filter: String::new(),
             side: Side::Collections,
             picked: None,
+            focus: None,
             dialog: None,
             window: None,
             editing_env: None,
@@ -557,6 +561,7 @@ impl Api {
             filter: String::new(),
             side: Side::Collections,
             picked: None,
+            focus: None,
             dialog: None,
             window: None,
             editing_env: None,
@@ -705,6 +710,14 @@ impl Api {
         }
         self.tabs.insert(id.clone(), ReqTab::new(request, origin));
         id
+    }
+
+    /// The request of the tab last worked in, if it comes from a collection.
+    pub fn focused_request(&self) -> Option<(u64, u64)> {
+        self.focus
+            .as_ref()
+            .and_then(|id| self.tabs.get(id))
+            .and_then(|t| t.origin)
     }
 
     /// The tabs whose request no longer is in its collection come loose.
