@@ -626,6 +626,10 @@ pub fn set_cookie_store(path: Option<std::path::PathBuf>) {
 }
 
 pub fn persist_cookies() {
+    // The jar is read and written under one lock: the last writer has the
+    // last state.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock();
     let Some(path) = COOKIE_FILE.lock().ok().and_then(|f| f.clone()) else {
         return;
     };
