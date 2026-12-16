@@ -12,7 +12,7 @@ Its settings (Preferences › Plugins) say which certificates to trust, the prox
 
 The big forms (cURL import, environments, cookies, inherited settings, run, export) open in a window over the editor.
 
-The grouped menus, the tabs and the colored method of the side panel need Ardoise 2.20 or later: an older editor ignores those fields (no separators, no tabs, no color). The red and violet tones, the colored method select, the fixed-width tables and the method pills of the tree need Ardoise 2.26 (SDK 0.26).
+The grouped menus, the tabs and the colored method of the side panel need Ardoise 2.20 or later: an older editor ignores those fields (no separators, no tabs, no color). The red and violet tones, the colored method select, the fixed-width tables and the method pills of the tree need Ardoise 2.26 (SDK 0.26); the request of the tab shown is lit in the list from Ardoise 2.27.
 
 ## Without the editor
 

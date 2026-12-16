@@ -2563,14 +2563,7 @@ impl Plugin for ApiPlugin {
             }
             tab => {
                 // Working in a tab makes it the one lit in the tree.
-                let moved = {
-                    let mut api = self.api();
-                    let moved = api.tabs.contains_key(tab) && api.focus.as_deref() != Some(tab);
-                    if moved {
-                        api.focus = Some(tab.to_string());
-                    }
-                    moved
-                };
+                let moved = self.api().focus_on(tab);
                 if moved {
                     self.draw_panel(host);
                 }
@@ -2611,6 +2604,13 @@ impl Plugin for ApiPlugin {
 
     fn tab_save(&mut self, host: &Host, tab: &str) {
         self.save(host, tab);
+    }
+
+    /// A tab came in front: it is the one lit in the tree.
+    fn tab_activated(&mut self, host: &Host, tab: &str) {
+        if self.api().focus_on(tab) {
+            self.draw_panel(host);
+        }
     }
 
     fn tab_closed(&mut self, host: &Host, tab: &str) {

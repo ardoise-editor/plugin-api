@@ -712,6 +712,15 @@ impl Api {
         id
     }
 
+    /// Makes a tab the one worked in; `true` when it changed (and it exists).
+    pub fn focus_on(&mut self, tab: &str) -> bool {
+        let moved = self.tabs.contains_key(tab) && self.focus.as_deref() != Some(tab);
+        if moved {
+            self.focus = Some(tab.to_string());
+        }
+        moved
+    }
+
     /// The request of the tab last worked in, if it comes from a collection.
     pub fn focused_request(&self) -> Option<(u64, u64)> {
         self.focus
@@ -794,5 +803,18 @@ mod tests {
         assert_eq!(now.len(), 19);
         assert_eq!(&now[4..5], "-");
         assert!(now.starts_with("20"));
+    }
+
+    #[test]
+    fn a_tab_brought_to_front_becomes_the_one_worked_in_once() {
+        let mut api = Api::load();
+        let a = api.add_tab(crate::api::model::Request::new("a"), Some((1, 1)));
+        let b = api.add_tab(crate::api::model::Request::new("b"), Some((1, 2)));
+        assert!(api.focus_on(&a));
+        assert!(!api.focus_on(&a), "already there: nothing to draw again");
+        assert!(api.focus_on(&b));
+        assert_eq!(api.focused_request(), Some((1, 2)));
+        assert!(!api.focus_on("gone"), "a tab that does not exist");
+        assert_eq!(api.focused_request(), Some((1, 2)));
     }
 }

@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-api"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "apple-native-keyring-store",
  "ardoise-plugin",
@@ -134,8 +134,8 @@ dependencies = [
 
 [[package]]
 name = "ardoise-plugin"
-version = "0.26.0"
-source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.26.0#11bcccd8887bb68685277c856ecbbc5e826faded"
+version = "0.27.0"
+source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.27.0#6099d036a4641032cb7d129b6c39458cc374061c"
 dependencies = [
  "serde",
  "serde_json",
